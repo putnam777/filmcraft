@@ -483,6 +483,7 @@ fn hostile_configurations_give_errors_not_crashes() {
         keyframe_interval: 30,
         profile: VtProfile::High,
         rate: VtRate::Vbr { target_kbps: 8000, max_kbps: 12_000 },
+        prioritize_speed: false,
     };
     let variants: Vec<(&str, VtConfig)> = vec![
         ("zero width", VtConfig { width: 0, ..base.clone() }),
@@ -666,6 +667,24 @@ fn hevc_declines_what_the_hardware_path_does_not_take() {
     assert_eq!((c.profile, c.rate), (VtProfile::HevcMain, VtRate::Cbr { kbps: 4000 }));
 }
 
+/// The export's Faster hardware encoding setting reaches the session: VideoToolbox reports the
+/// speed priority set when it is on (a misspelt key, looked up at run time, would leave it unset)
+/// and unset when it is off.
+#[test]
+fn faster_hardware_encoding_reaches_the_session() {
+    if !hevc_available() {
+        eprintln!("SKIPPED: no hardware HEVC encoder");
+        return;
+    }
+    let session = |faster: bool| {
+        let config = config_for(W, H, FPS, &ExportSettings { faster_hardware_encoding: faster, ..hevc_settings() }).expect("HEVC config");
+        assert_eq!(config.prioritize_speed, faster);
+        VtEncoder::with_rgba_input(config).expect("HEVC session")
+    };
+    assert!(session(true).prioritizes_speed(), "asked for speed, but the session does not favour it");
+    assert!(!session(false).prioritizes_speed());
+}
+
 #[test]
 fn hevc_format_follows_the_machine() {
     filmcraft_platform::register();
@@ -774,6 +793,7 @@ fn hevc_hostile_configurations_give_errors_not_crashes() {
         keyframe_interval: 30,
         profile: VtProfile::HevcMain,
         rate: VtRate::Vbr { target_kbps: 6000, max_kbps: 9000 },
+        prioritize_speed: false,
     };
     let variants: Vec<(&str, VtConfig)> = vec![
         ("zero width", VtConfig { width: 0, ..base.clone() }),
@@ -914,6 +934,7 @@ fn the_sessions_run_on_the_hardware_encoder() {
         keyframe_interval: 30,
         profile,
         rate: VtRate::Vbr { target_kbps: 6000, max_kbps: 9000 },
+        prioritize_speed: false,
     };
     for (name, profile) in [("H.264", VtProfile::High), ("HEVC", VtProfile::HevcMain)] {
         match VtEncoder::new(config(profile)) {

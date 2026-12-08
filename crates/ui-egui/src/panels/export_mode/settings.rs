@@ -663,6 +663,13 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
                     }
                 });
             }
+            // Only the macOS hardware encoder (VideoToolbox) has this trade-off, for H.265 and
+            // hardware H.264: much faster encoding for slightly lower picture quality.
+            if cfg!(target_os = "macos") && f != Format::Av1 && (hevc || s.hardware_encoding == HardwareEncoding::Auto) {
+                row(ui, t, tl!("Faster Hardware Encoding"), |ui| {
+                    check(ui, reg, "export.video.fasterHardwareEncoding", &mut s.faster_hardware_encoding, tl!("Favour speed over picture quality"));
+                });
+            }
         }
         Format::ProRes => {
             row(ui, t, tl!("Profile"), |ui| {

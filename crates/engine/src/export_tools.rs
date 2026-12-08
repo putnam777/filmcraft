@@ -292,6 +292,9 @@ fn apply_flat_overrides(settings: &mut ExportSettings, p: &Value, cmd: &str) -> 
     if let Some(v) = p.get("hardwareEncoding") {
         settings.hardware_encoding = parse_hardware_encoding(v, cmd)?;
     }
+    if let Some(v) = p.get("fasterHardwareEncoding") {
+        settings.faster_hardware_encoding = v.as_bool().ok_or_else(|| bad(cmd, "fasterHardwareEncoding: true | false"))?;
+    }
     if let Some(v) = p.get("gpuRendering") {
         settings.gpu_rendering = parse_gpu_rendering(v, cmd)?;
     }

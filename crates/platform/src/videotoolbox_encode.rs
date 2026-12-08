@@ -121,6 +121,10 @@ pub struct VtConfig {
     /// The profile, which also says whether this is an H.264 or an HEVC session.
     pub profile: VtProfile,
     pub rate: VtRate,
+    /// Ask the hardware encoder to favour speed over quality
+    /// (`kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality`). Ignored on a macOS that
+    /// does not have the key or an encoder that refuses it: the session then encodes as usual.
+    pub prioritize_speed: bool,
 }
 
 /// One compressed frame in decoding order, which is presentation order (times in the config's timescale).
@@ -481,14 +485,25 @@ unsafe extern "C" {
 /// app on macOS 11 and 12 ("Symbol not found"), although the encoder already falls back to an
 /// average bitrate when the key is unavailable. So it is looked up at run time instead.
 fn constant_bitrate_key() -> Option<&'static CFString> {
+    framework_key(c"kVTCompressionPropertyKey_ConstantBitRate")
+}
+
+/// `kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality`, or `None` on a macOS that does
+/// not have it (looked up at run time for the same reason as [`constant_bitrate_key`]).
+fn prioritize_speed_key() -> Option<&'static CFString> {
+    framework_key(c"kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality")
+}
+
+/// The VideoToolbox `CFStringRef` key constant called `name`, looked up at run time: `None` when
+/// this macOS does not have it. Only called with the names of such constants.
+fn framework_key(name: &CStr) -> Option<&'static CFString> {
     // `RTLD_DEFAULT` on macOS: search every image loaded into the process, VideoToolbox included.
     const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
-    const NAME: &CStr = c"kVTCompressionPropertyKey_ConstantBitRate";
-    // SAFETY: `NAME` is a valid NUL-terminated string; `dlsym` only reads it.
-    let symbol = unsafe { dlsym(RTLD_DEFAULT, NAME.as_ptr()) };
+    // SAFETY: `name` is a valid NUL-terminated string; `dlsym` only reads it.
+    let symbol = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
     let slot = NonNull::new(symbol)?.cast::<*const CFString>();
-    // SAFETY: the symbol is a `CFStringRef` constant exported by VideoToolbox, so `slot` points at a
-    // pointer to an immutable CFString that lives as long as the framework stays loaded (the whole
+    // SAFETY: the callers name VideoToolbox `CFStringRef` key constants only, so `slot` points at
+    // a pointer to an immutable CFString that lives as long as the framework stays loaded (the whole
     // process); it is read once and never written.
     unsafe { slot.read().as_ref() }
 }
@@ -652,6 +667,14 @@ impl VtEncoder {
         let _ = set_value(session, pk, pv.as_ref());
         let _ = set_value(session, tk, tv.as_ref());
         let _ = set_value(session, mk, mv.as_ref());
+
+        // Optional: a macOS without the key, or an encoder that refuses it, encodes as usual, and
+        // `prioritizes_speed` then says so.
+        if c.prioritize_speed
+            && let Some(key) = prioritize_speed_key()
+        {
+            let _ = set_bool(session, key, true);
+        }
         Ok(())
     }
 
@@ -660,7 +683,17 @@ impl VtEncoder {
     /// dropped by accident could never turn into a silent software encode.
     pub fn uses_hardware(&self) -> bool {
         // SAFETY: reading an immutable framework constant.
-        let key: &CFString = unsafe { kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder };
+        self.copy_bool(unsafe { kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder })
+    }
+
+    /// Whether the session favours encoding speed over quality: asked for
+    /// ([`VtConfig::prioritize_speed`]) and taken by this macOS and encoder.
+    pub fn prioritizes_speed(&self) -> bool {
+        prioritize_speed_key().is_some_and(|key| self.copy_bool(key))
+    }
+
+    /// A boolean session property: false when it is unset, not a boolean or cannot be read.
+    fn copy_bool(&self, key: &CFString) -> bool {
         let mut value: *mut CFType = std::ptr::null_mut();
         // SAFETY: the session is valid and `value` is a valid out-pointer for the CFTypeRef the
         // property is copied to (returned retained, +1); it stays null when the call fails.

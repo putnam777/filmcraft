@@ -1166,3 +1166,17 @@ fn cqp_multipass_spatial_aq_and_lookahead_flat_params_reach_export_settings() {
     assert_eq!(implied_cqp.bitrate_mode, filmcraft_export::BitrateMode::Cqp);
     assert_eq!(implied_cqp.qp, Some(28));
 }
+
+/// Faster hardware encoding is on unless turned off, also for settings saved before the option
+/// existed (a `settings` object without it), and can be turned off flat or inside `settings`.
+#[test]
+fn faster_hardware_encoding_is_on_unless_turned_off() {
+    let session = Session::default();
+    let settings_of = |params: Value| crate::export_tools::settings_from_params(&session, &params, "file.exportMedia").map(|(_, s)| s);
+    let on = |params: Value| settings_of(params).unwrap().faster_hardware_encoding;
+    assert!(on(json!({"format": "hevc", "path": "out.mp4"})));
+    assert!(on(json!({"format": "hevc", "path": "out.mp4", "settings": {"bitrateKbps": 8000}})), "an older saved setting keeps it on");
+    assert!(!on(json!({"format": "hevc", "path": "out.mp4", "fasterHardwareEncoding": false})));
+    assert!(!on(json!({"format": "hevc", "path": "out.mp4", "settings": {"fasterHardwareEncoding": false}})));
+    assert!(settings_of(json!({"format": "hevc", "path": "out.mp4", "fasterHardwareEncoding": "yes"})).is_err(), "only true or false");
+}

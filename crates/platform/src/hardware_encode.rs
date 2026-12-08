@@ -74,6 +74,7 @@ pub fn config_for(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Result
             BitrateMode::Cbr => VtRate::Cbr { kbps },
             _ => VtRate::Vbr { target_kbps: kbps, max_kbps },
         },
+        prioritize_speed: s.faster_hardware_encoding,
     })
 }
 
@@ -92,6 +93,7 @@ pub fn hevc_available() -> bool {
             keyframe_interval: 30,
             profile: VtProfile::HevcMain,
             rate: VtRate::Vbr { target_kbps: 2000, max_kbps: 3000 },
+            prioritize_speed: false,
         };
         let result = VtEncoder::new(probe);
         if let Err(why) = &result {
@@ -145,8 +147,12 @@ pub fn videotoolbox_encoder_factory(
             return None;
         }
     };
+    let asked_speed = config.prioritize_speed;
     match HardwareEncoder::open(config) {
         Ok(enc) => {
+            if asked_speed && !enc.vt.prioritizes_speed() {
+                log::info!("faster hardware {name} encoding not available on this Mac: encoding at the usual speed");
+            }
             filmcraft_export::note_hw_encode_session();
             Some(Ok(Box::new(enc)))
         }
@@ -331,6 +337,7 @@ mod tests {
             keyframe_interval: 30,
             profile: VtProfile::High,
             rate: VtRate::Vbr { target_kbps: 2000, max_kbps: 3000 },
+            prioritize_speed: false,
         }
     }
 
