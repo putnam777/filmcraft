@@ -1066,10 +1066,18 @@ fn run(app: &mut FilmcraftApp, d: &ClipDialogDraft) -> Result<Option<String>, St
             if cmd == "markers.addFlashCue" && q["name"].as_str().is_some_and(str::is_empty) {
                 q.as_object_mut().map(|m| m.remove("name"));
             }
-            if cmd == "sequence.transcribe" && q["language"] == "auto" {
-                q.as_object_mut().map(|m| m.remove("language"));
+            if cmd == "sequence.transcribe" {
+                if q["language"] == "auto" {
+                    q.as_object_mut().map(|m| m.remove("language"));
+                }
+                // a long recording takes minutes: transcribe on a worker, with progress in the
+                // status bar and the Text panel
+                q["background"] = json!(true);
             }
-            s.execute(cmd, q).map_err(|e| e.to_string())?;
+            let r = s.execute(cmd, q).map_err(|e| e.to_string())?;
+            if cmd == "sequence.transcribe" && r["background"] == true {
+                app.ui.status = tl!("Transcribing in the background (see Progress)").into();
+            }
             Ok(None)
         }
     }

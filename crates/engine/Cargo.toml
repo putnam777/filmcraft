@@ -15,6 +15,9 @@ default = []
 whisper = ["filmcraft-speech/whisper"]
 # Speech-model downloads over HTTPS.
 speech-download = ["filmcraft-speech/download"]
+# Fast speech-to-text with Parakeet TDT (ONNX Runtime, loaded at run time; downloaded with the
+# model on first use).
+parakeet = ["filmcraft-speech/parakeet", "speech-download"]
 # Natural voices for Text to Speech: Kokoro-82M on candle (CPU) and their download.
 neural-voices = ["filmcraft-tts/kokoro", "speech-download"]
 

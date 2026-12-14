@@ -191,8 +191,17 @@ const ANALYSIS_CACHE: &[(&str, &str)] = &[("mediaCache", "In the Media Cache"), 
 const TRANSCRIBE_SCOPE: &[(&str, &str)] =
     &[("sequenceClips", "Auto-transcribe only clips in sequences"), ("allImported", "Auto-transcribe all imported clips")];
 
-const MODELS: &[(&str, &str)] =
-    &[("whisper-tiny", "Whisper tiny (fastest)"), ("whisper-base", "Whisper base (balanced)"), ("whisper-small", "Whisper small (most accurate)")];
+/// Speech models; Parakeet first where this build runs it.
+const MODELS: &[(&str, &str)] = if filmcraft_speech::models::PARAKEET_PLATFORM {
+    &[
+        ("parakeet-tdt-0.6b-v3", "Parakeet (fast; English + 24 European languages)"),
+        ("whisper-tiny", "Whisper tiny"),
+        ("whisper-base", "Whisper base"),
+        ("whisper-small", "Whisper small (most accurate, slowest)"),
+    ]
+} else {
+    &[("whisper-tiny", "Whisper tiny (fastest)"), ("whisper-base", "Whisper base (balanced)"), ("whisper-small", "Whisper small (most accurate)")]
+};
 
 const AUTO_SCROLL: &[(&str, &str)] = &[("noScroll", "No Scroll"), ("pageScroll", "Page Scroll"), ("smoothScroll", "Smooth Scroll")];
 

@@ -5,7 +5,10 @@
 //! merge, delete), track choice and the track style. Every edit dispatches a `captions.*` engine
 //! command; every widget registers an automation id (`text.*`). The Transcript tab shows the
 //! sequence transcript as speaker paragraphs of clickable words (click, Shift+click to extend);
-//! the selection marks In/Out and can be extracted or lifted (`transcript.*` commands).
+//! the selection marks In/Out and moves the playhead there, and can be extracted or lifted
+//! (`transcript.*` commands). The word at the playhead is highlighted and the list follows it:
+//! a jump in the timeline or playback scrolls that word into view (paused for a few seconds after
+//! the list is scrolled by hand).
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use filmcraft_project::{CaptionAlign, CaptionAnchor, CaptionFormat};
@@ -580,6 +583,13 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             tl!("This build has no speech-to-text; import a transcript with transcript.set.")
         };
         ui.painter().text(c - vec2(0.0, 8.0), Align2::CENTER_CENTER, note, Tokens::ui(12.0), t.text_dim);
+        // A transcription running in the background: its progress and a Stop button in place of
+        // the Transcribe button (the status bar shows it too).
+        if let Some(job) = filmcraft_engine::transcript::running_job(&app.session).cloned() {
+            transcribing(app, ui, c, &job, &mut actions);
+            run(app, ui, actions);
+            return;
+        }
         let r = Rect::from_center_size(c + vec2(0.0, 26.0), vec2(200.0, 26.0));
         // without speech-to-text the button is shown disabled: it looked ready and a click did
         // nothing visible (the refusal only flashed in the status bar, #2402)
@@ -596,7 +606,7 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             e.enabled = Some(available);
         }
         if available && resp.clicked() {
-            actions.push(("transcript.generate".into(), json!({})));
+            actions.push(("transcript.generate".into(), json!({"background": true})));
         } else if !available {
             resp.on_hover_text(note);
         }
@@ -643,6 +653,15 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let paras = &content.paragraphs;
     let rate = app.session.sequence_rate();
     let df = app.session.active_sequence().is_some_and(|q| q.settings.drop_frame);
+    app.auto.add("text.transcript.list", list, "Transcript");
+    // the list follows the playhead (see `follow_playhead`); scrolling it by hand pauses that
+    let now = ui.input(|i| i.time);
+    let scrolled_by_hand = ui.rect_contains_pointer(list) && ui.input(|i| i.smooth_scroll_delta.y != 0.0);
+    let follow_id = egui::Id::unique("transcript-follow");
+    if scrolled_by_hand {
+        ui.data_mut(|d| d.insert_temp(follow_id.with("manual"), now));
+    }
+    let mut current_rect: Option<Rect> = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list.shrink(6.0)).id_salt("transcript-list"));
     egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("transcript-scroll").show(&mut child, |ui| {
         ui.set_width(list.width() - 16.0);
@@ -665,6 +684,9 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                     let resp = ui.add(egui::Label::new(text).sense(Sense::click()));
                     app.auto.add(&format!("text.transcript.word.{i}"), resp.rect, &w.text);
+                    if Some(i) == current {
+                        current_rect = Some(resp.rect);
+                    }
                     if resp.clicked() {
                         let shift = ui.input(|inp| inp.modifiers.shift);
                         app.ui.transcript_sel = Some(match (shift, sel) {
@@ -678,8 +700,32 @@ fn transcript(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             });
             ui.add_space(8.0);
         }
+        follow_playhead(ui, follow_id, current, current_rect, now);
     });
     run(app, ui, actions);
+}
+
+/// Seconds the transcript stops following the playhead after it was scrolled by hand.
+const FOLLOW_PAUSE: f64 = 3.0;
+
+/// Keep the word at the playhead in view: when the playhead reaches another word that is out of
+/// view (a jump in the timeline, or playback running past the bottom), scroll it to the middle.
+/// Not while the list was scrolled by hand in the last `FOLLOW_PAUSE` seconds, and not again for
+/// the same word, so a list scrolled away from a still playhead stays where it was put.
+fn follow_playhead(ui: &mut egui::Ui, id: egui::Id, current: Option<usize>, rect: Option<Rect>, now: f64) {
+    let (Some(word), Some(rect)) = (current, rect) else {
+        ui.data_mut(|d| d.remove::<usize>(id));
+        return;
+    };
+    let manual = ui.data(|d| d.get_temp::<f64>(id.with("manual"))).is_some_and(|t| now - t < FOLLOW_PAUSE);
+    if manual || ui.data(|d| d.get_temp::<usize>(id)) == Some(word) {
+        return;
+    }
+    let visible = ui.clip_rect();
+    if !(visible.contains(rect.min) && visible.contains(rect.max)) {
+        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+    }
+    ui.data_mut(|d| d.insert_temp(id, word));
 }
 
 fn filmcraft_speech_available(app: &FilmcraftApp) -> bool {
@@ -940,6 +986,36 @@ fn caption_style_preset_save_dialog(app: &mut FilmcraftApp, ctx: &egui::Context,
         d.insert_temp(open_id, open.then_some((track, epoch)));
         d.insert_temp(name_id, name);
     });
+}
+
+/// The Transcript tab while a background transcription runs: a progress bar with the job's
+/// status and time left, and a Stop button (`jobs.cancel`: nothing is changed).
+fn transcribing(app: &mut FilmcraftApp, ui: &mut egui::Ui, c: egui::Pos2, job: &filmcraft_engine::Job, actions: &mut Vec<(String, Value)>) {
+    let t = app.tokens;
+    let f = job.progress.fraction().clamp(0.0, 1.0);
+    let bar = Rect::from_center_size(c + vec2(0.0, 22.0), vec2(240.0, 6.0));
+    ui.painter().rect_filled(bar, 3.0, t.separator);
+    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, bar.height())), 3.0, t.accent);
+    let status = job.progress.status.lock().map(|s| s.clone()).unwrap_or_default();
+    let left = match job.progress.eta() {
+        Some(d) if d.as_secs() >= 3600 => format!(" · about {}h {:02}m left", d.as_secs() / 3600, d.as_secs() % 3600 / 60),
+        Some(d) if d.as_secs() >= 60 => format!(" · about {} min left", d.as_secs().div_ceil(60)),
+        Some(_) => " · less than a minute left".into(),
+        None => String::new(),
+    };
+    let line = format!("{status}{left}");
+    ui.painter().text(c + vec2(0.0, 40.0), Align2::CENTER_CENTER, &line, Tokens::ui(11.0), t.text_dim);
+    app.auto.add("text.transcript.progress", bar, &line);
+    let stop = Rect::from_center_size(c + vec2(0.0, 66.0), vec2(90.0, 22.0));
+    let resp = ui.interact(stop, egui::Id::unique("text.transcript.stop"), Sense::click());
+    ui.painter().rect_stroke(stop, 11.0, egui::Stroke::new(1.0, if resp.hovered() { t.text } else { t.separator }), egui::StrokeKind::Inside);
+    ui.painter().text(stop.center(), Align2::CENTER_CENTER, tl!("Stop"), Tokens::ui(12.0), t.text);
+    app.auto.add("text.transcript.stop", stop, "Stop");
+    if resp.clicked() {
+        actions.push(("jobs.cancel".into(), json!({"job": job.id})));
+    }
+    // keep the bar moving while nothing else repaints
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
 }
 
 fn run(app: &mut FilmcraftApp, ui: &egui::Ui, actions: Vec<(String, Value)>) {

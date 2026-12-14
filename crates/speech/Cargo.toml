@@ -13,8 +13,12 @@ workspace = true
 default = []
 # Whisper inference on the CPU via candle (pure Rust). Off by default (and in wasm builds).
 whisper = ["dep:candle-core", "dep:candle-nn"]
-# Model downloads over HTTPS (pure-Rust TLS: rustls + RustCrypto, OS certificate verification).
-download = ["dep:ureq", "dep:rustls", "dep:rustls-rustcrypto"]
+# Model downloads over HTTPS (pure-Rust TLS: rustls + RustCrypto, OS certificate verification),
+# and unpacking of downloaded .tar.bz2 / .tgz archives (pure Rust).
+download = ["dep:ureq", "dep:rustls", "dep:rustls-rustcrypto", "dep:tar", "dep:bzip2", "dep:flate2"]
+# Parakeet TDT (fast speech-to-text) with ONNX Runtime, loaded at run time from the model folder
+# (`ort`'s load-dynamic: no native library at build time). Off by default.
+parakeet = ["dep:ort"]
 
 [dependencies]
 filmcraft-time = { workspace = true }
@@ -29,10 +33,18 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 rustls = { version = "0.23", default-features = false, optional = true }
 rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
 sha2 = "0.10"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"], optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+bzip2 = { version = "0.6", optional = true }
+flate2 = { version = "1", optional = true }
 
 [[example]]
 name = "transcribe"
 required-features = ["whisper"]
+
+[[example]]
+name = "parakeet"
+required-features = ["parakeet", "download"]
 
 [dev-dependencies]
 tempfile = "3.27"

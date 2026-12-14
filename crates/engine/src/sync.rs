@@ -128,13 +128,20 @@ pub fn timeline_clip(p: &Project, ti: &TrackItem) -> SyncClip {
 /// stream at its own sample rate and channel count (plus the frames it reads past the window)
 /// stays under the audio buffer limit, e.g. for a multichannel high-rate stream.
 fn chunk_frames(stream: Option<&filmcraft_media::AudioStreamInfo>) -> usize {
-    let wanted = (ANALYSIS_CHUNK_SECONDS * ANALYSIS_RATE as u64) as usize;
+    read_chunk_frames(stream, ANALYSIS_RATE, ANALYSIS_CHUNK_SECONDS)
+}
+
+/// Frames per chunked audio read at `rate`: `seconds` long, shortened so the decoder's buffer for
+/// the stream at its own sample rate and channel count (plus the frames it reads past the window)
+/// stays under the audio buffer limit. Shared by every reader of long audio (sync, transcription).
+pub(crate) fn read_chunk_frames(stream: Option<&filmcraft_media::AudioStreamInfo>, rate: u32, seconds: u64) -> usize {
+    let wanted = (seconds * rate as u64) as usize;
     let Some(a) = stream else { return wanted };
     let per_frame = (a.channels.max(1) as usize).saturating_mul(std::mem::size_of::<f32>());
     // source frames one buffer can hold, less a margin for the decoder's extra frames
     let room = (filmcraft_media::MAX_AUDIO_BUFFER_BYTES / per_frame).saturating_sub(64);
-    let fits = (room as u128 * ANALYSIS_RATE as u128 / a.sample_rate.max(1) as u128) as usize;
-    wanted.min(fits).max(ANALYSIS_RATE as usize / 100)
+    let fits = (room as u128 * rate as u128 / a.sample_rate.max(1) as u128) as usize;
+    wanted.min(fits).max(rate as usize / 100)
 }
 
 /// Mono audio of a clip's media range at [`ANALYSIS_RATE`] (None: no audio).

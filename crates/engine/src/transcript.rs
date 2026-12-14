@@ -126,21 +126,57 @@ struct ItemAudio {
     from_file: bool,
 }
 
-fn decode_audio(s: &Session, item: ItemId, dur: Tick) -> Option<Vec<f32>> {
-    let src = s.source(item)?;
+/// Seconds of audio per read while decoding a recording for the recogniser.
+const DECODE_CHUNK_SECONDS: u64 = 60;
+
+/// Mono 16 kHz audio of a media item: `Ok(None)` when it has no audio, `Err` when reading failed.
+///
+/// Read in short chunks, each mixed down to mono as it arrives: one read of the whole recording is
+/// a planar buffer of channels x length, which for stereo over about 70 minutes exceeds the audio
+/// buffer limit, and the failed read was reported as "none of the clips has audio" (as for sync,
+/// #3554). Chunked, only the mono result grows with the length (about 3.8 MB per minute).
+fn decode_audio(s: &Session, item: ItemId, dur: Tick) -> std::result::Result<Option<Vec<f32>>, String> {
+    let Some(src) = s.source(item) else { return Ok(None) };
+    decode_source(&*src, dur, &mut |_| true)
+}
+
+/// Why [`decode_source`] stopped early when its progress callback asked it to.
+const STOPPED: &str = "stopped";
+
+/// [`decode_audio`] for a source already opened (a background job holds the source, not the
+/// session). `progress` gets the fraction decoded after each chunk; returning false stops the
+/// read with `Err(STOPPED)`.
+fn decode_source(src: &dyn filmcraft_media::MediaSource, dur: Tick, progress: &mut dyn FnMut(f32) -> bool) -> std::result::Result<Option<Vec<f32>>, String> {
     if !src.info().has_audio() {
-        return None;
+        return Ok(None);
     }
     let sr = filmcraft_speech::SAMPLE_RATE;
     let len = dur.to_units_floor(sr as i64).max(0) as usize;
-    let buf = src.audio(0, len, sr).ok()?;
-    Some(filmcraft_speech::downmix(&buf.channels))
+    let chunk = crate::sync::read_chunk_frames(src.info().audio(), sr, DECODE_CHUNK_SECONDS);
+    let mut mono: Vec<f32> = Vec::with_capacity(len);
+    let mut done = 0usize;
+    while done < len {
+        let n = chunk.min(len - done);
+        let buf = src.audio(done as i64, n, sr).map_err(|e| e.to_string())?;
+        let part = filmcraft_speech::downmix(&buf.channels);
+        let short = part.len() < n;
+        mono.extend(part);
+        if short {
+            // the media ended inside this chunk: keep later samples from shifting earlier
+            break;
+        }
+        done += n;
+        if !progress(done as f32 / len.max(1) as f32) {
+            return Err(STOPPED.into());
+        }
+    }
+    Ok(Some(mono))
 }
 
-fn item_audio(s: &Session, item: ItemId) -> Option<ItemAudio> {
-    let dur = match &s.project.item(item)?.kind {
-        ItemKind::Media(m) => m.duration(),
-        _ => return None,
+fn item_audio(s: &Session, item: ItemId) -> std::result::Result<Option<ItemAudio>, String> {
+    let dur = match s.project.item(item).map(|i| &i.kind) {
+        Some(ItemKind::Media(m)) => m.duration(),
+        _ => return Ok(None),
     };
     // A deferral flagged before this read is not this read's; keep it for whoever set it.
     let earlier = filmcraft_media::pending::take();
@@ -149,8 +185,8 @@ fn item_audio(s: &Session, item: ItemId) -> Option<ItemAudio> {
     if earlier || deferred {
         filmcraft_media::pending::mark();
     }
-    let samples = audio?;
-    Some(ItemAudio { samples, from_file: !deferred && s.media.offline_status(item).is_none() })
+    let Some(samples) = audio? else { return Ok(None) };
+    Ok(Some(ItemAudio { samples, from_file: !deferred && s.media.offline_status(item).is_none() }))
 }
 
 fn speech_err(e: SpeechError) -> EngineError {
@@ -220,7 +256,8 @@ fn cache_key(s: &Session, item: ItemId, model: &str, opts: &Options) -> Option<c
     Some(crate::transcript_cache::Key {
         identity,
         duration: m.duration().0,
-        model: model.to_string(),
+        // a transcript whose speakers an older speaker labelling found is not reused
+        model: if opts.diarize { format!("{model}+speakers-v{}", filmcraft_speech::diarize::VERSION) } else { model.to_string() },
         language: opts.language.clone(),
         diarize: opts.diarize,
         max_speakers: if opts.diarize { opts.max_speakers } else { 0 },
@@ -245,11 +282,17 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         max_speakers: u64_p(p, "maxSpeakers").map(|n| n.clamp(1, 32) as usize).unwrap_or(Options::default().max_speakers),
     };
     let cache = transcript_cache(s);
+    // `background`: a job on a worker thread (the status bar shows its progress and can stop it);
+    // the transcripts are applied by [`poll`] when it finishes. The web build has no threads.
+    if bool_p(p, "background").unwrap_or(false) && !cfg!(target_arch = "wasm32") {
+        return generate_in_background(s, items, model, opts, cache);
+    }
     // Loaded at the first item the cache doesn't have, so reusing never loads the model.
     let mut t: Option<Arc<dyn Transcriber>> = None;
     let mut done: Vec<(ItemId, Transcript)> = Vec::new();
     let mut skipped = Vec::new();
     let mut cached = Vec::new();
+    let mut read_errors: Vec<String> = Vec::new();
     for item in items {
         let key = cache.as_ref().filter(|_| may_use_cache(s, item)).and_then(|_| cache_key(s, item, &model, &opts));
         if let (Some(dir), Some(key)) = (&cache, &key)
@@ -269,9 +312,18 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
             Some(t) => t.clone(),
             None => t.insert(transcriber(s, &model)?).clone(),
         };
-        let Some(audio) = item_audio(s, item) else {
-            skipped.push(item.0);
-            continue;
+        let audio = match item_audio(s, item) {
+            Ok(Some(audio)) => audio,
+            Ok(None) => {
+                skipped.push(item.0);
+                continue;
+            }
+            Err(e) => {
+                log::warn!("could not read the audio of item {} to transcribe it: {e}", item.0);
+                read_errors.push(e);
+                skipped.push(item.0);
+                continue;
+            }
         };
         let mut tr = rec.transcribe(&audio.samples, &opts, &mut |_, _| true).map_err(speech_err)?;
         tr.normalize();
@@ -289,19 +341,374 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
         done.push((item, tr));
     }
     if done.is_empty() {
+        // A clip whose audio could not be read is not a clip without audio: say why.
+        if let Some(e) = read_errors.first() {
+            return Err(EngineError::Other(format!("could not read the audio to transcribe: {e}")));
+        }
         return Err(EngineError::Other("none of the clips has audio to transcribe".into()));
     }
-    let report: Vec<Value> = done
-        .iter()
-        .map(|(i, t)| json!({"item": i.0, "words": t.words.len(), "speakers": t.speakers.len(), "language": t.language, "source": t.source}))
-        .collect();
+    if opts.diarize {
+        zoom_names(s, &mut done);
+    }
+    let report: Vec<Value> = done.iter().map(|(i, t)| report_item(*i, t)).collect();
+    apply(s, done)?;
+    Ok(json!({"items": report, "skipped": skipped, "cached": cached}))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transcribing in the background
+// ---------------------------------------------------------------------------------------------
+
+/// One item a background transcription decodes and recognises.
+struct Work {
+    item: ItemId,
+    name: String,
+    src: filmcraft_media::SharedSource,
+    dur: Tick,
+    /// Whether the source is the file itself, not the offline slate (see [`ItemAudio::from_file`]).
+    from_file: bool,
+    /// Where to cache the transcript (checked again against the file when it is applied).
+    key: Option<crate::transcript_cache::Key>,
+}
+
+/// A transcript a background job made, with what [`poll`] needs to cache it.
+pub struct Made {
+    item: ItemId,
+    transcript: Transcript,
+    from_file: bool,
+    key: Option<crate::transcript_cache::Key>,
+}
+
+/// What a finished background transcription found.
+#[derive(Default)]
+pub struct Outcome {
+    made: Vec<Made>,
+    /// Items without audio, and items whose audio could not be read.
+    skipped: Vec<u64>,
+    read_errors: Vec<String>,
+}
+
+/// A running background transcription; applied by [`poll`] when it finishes.
+pub struct PendingTranscription {
+    pub job: u64,
+    /// Transcripts found in the transcript cache when the job started.
+    cached: Vec<(ItemId, Transcript)>,
+    outcome: Arc<std::sync::Mutex<Option<Outcome>>>,
+    /// `Session::document_epoch` when the job started: ids mean something else in another project.
+    epoch: u64,
+    /// Speakers are labelled (Zoom names are used where a Zoom transcript is beside the file).
+    diarize: bool,
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The background transcription that is running, if any (the Text panel shows its progress).
+pub fn running_job(s: &Session) -> Option<&crate::Job> {
+    use std::sync::atomic::Ordering;
+    s.transcript_jobs.iter().find_map(|pj| s.jobs.iter().find(|j| j.id == pj.job)).filter(|j| !j.progress.finished.load(Ordering::Relaxed))
+}
+
+/// Progress units per item (the job's `total` is items x this).
+const UNITS: u64 = 10_000;
+/// Share of an item's progress that decoding its audio takes; recognition takes the rest.
+const DECODE_SHARE: f32 = 0.1;
+
+fn generate_in_background(s: &mut Session, items: Vec<ItemId>, model: String, opts: Options, cache: Option<std::path::PathBuf>) -> Result<Value> {
+    let diarize = opts.diarize;
+    if running_job(s).is_some() {
+        return Err(EngineError::Other("a transcription is already running (see the progress in the status bar)".into()));
+    }
+    let mut cached: Vec<(ItemId, Transcript)> = Vec::new();
+    let mut work: Vec<Work> = Vec::new();
+    let mut skipped: Vec<u64> = Vec::new();
+    for item in items {
+        let key = cache.as_ref().filter(|_| may_use_cache(s, item)).and_then(|_| cache_key(s, item, &model, &opts));
+        if let (Some(dir), Some(key)) = (&cache, &key)
+            && let Some(tr) = crate::transcript_cache::load(dir, key)
+        {
+            cached.push((item, tr));
+            continue;
+        }
+        let dur = match s.project.item(item).map(|i| &i.kind) {
+            Some(ItemKind::Media(m)) => m.duration(),
+            _ => {
+                skipped.push(item.0);
+                continue;
+            }
+        };
+        let Some(src) = s.source(item).filter(|src| src.info().has_audio()) else {
+            skipped.push(item.0);
+            continue;
+        };
+        let name = s.project.item(item).map(|i| i.name.clone()).unwrap_or_default();
+        let from_file = s.media.offline_status(item).is_none();
+        work.push(Work { item, name, src, dur, from_file, key });
+    }
+    if work.is_empty() {
+        // everything came from the cache (or nothing has audio): no job needed
+        if cached.is_empty() {
+            return Err(EngineError::Other("none of the clips has audio to transcribe".into()));
+        }
+        if diarize {
+            zoom_names(s, &mut cached);
+        }
+        let report: Vec<Value> = cached.iter().map(|(i, t)| report_item(*i, t)).collect();
+        let ids: Vec<u64> = cached.iter().map(|(i, _)| i.0).collect();
+        apply(s, cached)?;
+        return Ok(json!({"items": report, "skipped": skipped, "cached": ids}));
+    }
+    // The model is checked here, so an unknown model fails now; it is loaded on the worker (a
+    // large model takes a while to read), and a model not yet on disk is downloaded there first
+    // (once; the job shows the download's progress), where this build can download.
+    let mut download: Option<u64> = None;
+    let load: Box<dyn FnOnce(&mut dyn FnMut(f32, String) -> bool) -> std::result::Result<Arc<dyn Transcriber>, String> + Send> = match &s.transcriber {
+        Some(t) => {
+            let t = t.clone();
+            Box::new(move |_| Ok(t))
+        }
+        None => {
+            if !filmcraft_speech::available() {
+                return Err(EngineError::Other(NO_SPEECH.into()));
+            }
+            let dir = models_dir().ok_or_else(|| EngineError::Other("no data directory for speech models".into()))?;
+            let m = filmcraft_speech::models::find(&model).ok_or_else(|| speech_err(SpeechError::UnknownModel(model.clone())))?;
+            if !filmcraft_speech::models::installed(&dir, m) {
+                if !cfg!(feature = "speech-download") {
+                    return Err(speech_err(SpeechError::NotInstalled(model.clone())));
+                }
+                download = Some(filmcraft_speech::models::missing_bytes(&dir, m));
+            }
+            let model = model.clone();
+            Box::new(move |progress: &mut dyn FnMut(f32, String) -> bool| {
+                #[cfg(feature = "speech-download")]
+                if !filmcraft_speech::models::installed(&dir, m) {
+                    let mb = filmcraft_speech::models::missing_bytes(&dir, m) / 1_000_000;
+                    filmcraft_speech::models::download(&dir, m, &mut |done, total, _| {
+                        let f = done as f32 / total.max(1) as f32;
+                        progress(f, format!("Downloading the speech model (once): {} of {mb} MB", done / 1_000_000))
+                    })
+                    .map_err(|e| match e {
+                        SpeechError::Cancelled => STOPPED.to_string(),
+                        e => format!("downloading {}: {e}", m.id),
+                    })?;
+                }
+                #[cfg(not(feature = "speech-download"))]
+                let _ = (&progress, m);
+                progress(1.0, "Loading the speech model".into());
+                filmcraft_speech::load(&dir, &model).map_err(|e| e.to_string())
+            })
+        }
+    };
+    let id = s.jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+    let label = match work.as_slice() {
+        [w] => format!("Transcribing {}", w.name),
+        _ => format!("Transcribing {} clips", work.len()),
+    };
+    let job = crate::Job { id, label, progress: Default::default(), result: Default::default() };
+    // a download is one more step of the job's progress, before the clips
+    let first = u64::from(download.is_some());
+    job.progress.total.store((first + work.len() as u64) * UNITS, std::sync::atomic::Ordering::Relaxed);
+    *lock(&job.progress.status) = match download {
+        Some(b) => format!("Downloading the speech model (once, {} MB)", b / 1_000_000),
+        None => "Loading the speech model".into(),
+    };
+    let outcome: Arc<std::sync::Mutex<Option<Outcome>>> = Arc::default();
+    let n_work = work.len();
+    let (prog, res, out) = (job.progress.clone(), job.result.clone(), outcome.clone());
+    let run = move || {
+        use std::sync::atomic::Ordering;
+        let t0 = web_time::Instant::now();
+        let mut found = Outcome { skipped, ..Default::default() };
+        let set = |k: usize, frac: f32, status: String| {
+            let units = (first + k as u64) * UNITS + (frac.clamp(0.0, 1.0) * UNITS as f32) as u64;
+            prog.done.store(units, Ordering::Relaxed);
+            *lock(&prog.status) = status;
+            !prog.cancel.load(Ordering::Relaxed)
+        };
+        let err: Option<String> = (|| {
+            let rec = load(&mut |f, msg| {
+                let units = (f.clamp(0.0, 1.0) * (first * UNITS) as f32) as u64;
+                prog.done.store(units, Ordering::Relaxed);
+                *lock(&prog.status) = msg;
+                !prog.cancel.load(Ordering::Relaxed)
+            })?;
+            for (k, w) in work.iter().enumerate() {
+                let who = if n_work == 1 { String::new() } else { format!("{}: ", w.name) };
+                let audio = decode_source(&*w.src, w.dur, &mut |f| set(k, f * DECODE_SHARE, format!("{who}reading the audio {:.0}%", f * 100.0)));
+                let samples = match audio {
+                    Ok(Some(a)) => a,
+                    Ok(None) => {
+                        found.skipped.push(w.item.0);
+                        continue;
+                    }
+                    Err(e) if e == STOPPED => return Err(STOPPED.into()),
+                    Err(e) => {
+                        log::warn!("could not read the audio of item {} to transcribe it: {e}", w.item.0);
+                        found.read_errors.push(format!("{}: {e}", w.name));
+                        found.skipped.push(w.item.0);
+                        continue;
+                    }
+                };
+                let mut cb = |f: f32, msg: &str| set(k, DECODE_SHARE + f * (1.0 - DECODE_SHARE), format!("{who}{msg}"));
+                let mut tr = match rec.transcribe(&samples, &opts, &mut cb) {
+                    Ok(t) => t,
+                    Err(SpeechError::Cancelled) => return Err(STOPPED.into()),
+                    Err(e) => return Err(format!("{}: {e}", w.name)),
+                };
+                tr.normalize();
+                found.made.push(Made { item: w.item, transcript: tr, from_file: w.from_file, key: w.key.clone() });
+            }
+            Ok::<(), String>(())
+        })()
+        .err();
+        let secs = t0.elapsed().as_secs_f64();
+        let words: usize = found.made.iter().map(|m| m.transcript.words.len()).sum();
+        *lock(&prog.status) = match &err {
+            Some(e) if e == STOPPED => "Stopped: nothing was changed".into(),
+            Some(e) => e.clone(),
+            None => format!("Transcribed {words} words ({secs:.0}s)"),
+        };
+        let r = match err {
+            Some(e) => {
+                *lock(&prog.error) = Some(e.clone());
+                Err(e)
+            }
+            None => {
+                *lock(&out) = Some(found);
+                Ok(filmcraft_export::Report { path: String::new(), seconds: secs, ..Default::default() })
+            }
+        };
+        *lock(&res) = Some(r);
+        prog.finished.store(true, Ordering::Relaxed);
+    };
+    let run = crate::export_tools::guard_job(job.progress.clone(), job.result.clone(), run);
+    let cached_ids: Vec<u64> = cached.iter().map(|(i, _)| i.0).collect();
+    s.jobs.push(job);
+    s.transcript_jobs.push(PendingTranscription { job: id, cached, outcome, epoch: s.document_epoch, diarize });
+    std::thread::Builder::new().name("filmcraft-transcribe".into()).spawn(run).map_err(|e| EngineError::Other(e.to_string()))?;
+    Ok(json!({"job": id, "background": true, "items": n_work, "cached": cached_ids}))
+}
+
+/// Largest Zoom transcript read (a day of talk is a few MB).
+const MAX_ZOOM_VTT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The Zoom transcript beside `item`'s file, if there is one: Zoom saves a recording as
+/// `GMT…_Recording_1280x720.mp4` / `GMT…_Recording.m4a` / `GMT…_Recording_separate1.m4a` and its
+/// audio transcript as `GMT…_Recording.transcript.vtt`.
+fn zoom_transcript(s: &Session, item: ItemId) -> Option<String> {
+    let ItemKind::Media(m) = &s.project.item(item)?.kind else { return None };
+    let filmcraft_project::MediaRef::File { path } = &m.media else { return None };
+    let file = s.media.follow(path).ok()?;
+    let p = std::path::Path::new(&file);
+    let stem = p.file_stem()?.to_str()?;
+    // drop Zoom's `_<width>x<height>` / `_separate<n>` suffix
+    let base = match stem.rsplit_once('_') {
+        Some((head, tail))
+            if tail.strip_prefix("separate").is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+                || tail.split_once('x').is_some_and(|(w, h)| !w.is_empty() && !h.is_empty() && w.chars().chain(h.chars()).all(|c| c.is_ascii_digit())) =>
+        {
+            head
+        }
+        _ => stem,
+    };
+    let vtt = p.with_file_name(format!("{base}.transcript.vtt"));
+    let bytes = s.services.read_file_bounded(&vtt.to_string_lossy(), MAX_ZOOM_VTT_BYTES).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Speakers from a Zoom transcript beside the file, for the transcripts that have one: Zoom's
+/// names and turns replace the voice-based labels (see `filmcraft_speech::zoom`).
+fn zoom_names(s: &Session, done: &mut [(ItemId, Transcript)]) {
+    for (item, t) in done.iter_mut() {
+        let Some(vtt) = zoom_transcript(s, *item) else { continue };
+        if filmcraft_speech::zoom::label(t, &vtt).is_some() && !t.source.contains("Zoom") {
+            t.source = format!("{} + Zoom speaker names", t.source);
+        }
+    }
+}
+
+fn report_item(i: ItemId, t: &Transcript) -> Value {
+    json!({"item": i.0, "words": t.words.len(), "speakers": t.speakers.len(), "language": t.language, "source": t.source})
+}
+
+/// Attach transcripts to their items in one undo step ("Transcribe").
+fn apply(s: &mut Session, done: Vec<(ItemId, Transcript)>) -> Result<()> {
     s.edit("Transcribe", move |pr, _| {
         for (i, t) in done {
             pr.transcripts.insert(i, Arc::new(t));
         }
         Ok(())
-    })?;
-    Ok(json!({"items": report, "skipped": skipped, "cached": cached}))
+    })
+}
+
+/// Apply finished background transcriptions (one undo step each) and drop finished or stopped
+/// ones. Called once per UI frame from [`Session::poll_persistence`].
+pub fn poll(s: &mut Session) {
+    use std::sync::atomic::Ordering;
+    let mut i = 0;
+    while i < s.transcript_jobs.len() {
+        let job = s.jobs.iter().find(|j| j.id == s.transcript_jobs[i].job);
+        let finished = job.is_none_or(|j| j.progress.finished.load(Ordering::Relaxed));
+        let cancelled = job.is_some_and(|j| j.progress.cancel.load(Ordering::Relaxed));
+        let failed = job.and_then(|j| lock(&j.result).as_ref().and_then(|r| r.as_ref().err().cloned()));
+        if !finished {
+            i += 1;
+            continue;
+        }
+        let pj = s.transcript_jobs.remove(i);
+        if cancelled {
+            continue;
+        }
+        if let Some(e) = failed {
+            s.error_toast("transcript.generate", format!("Transcription failed: {e}"));
+            continue;
+        }
+        let Some(outcome) = lock(&pj.outcome).take() else { continue };
+        if pj.epoch != s.document_epoch {
+            s.error_toast("transcript.generate", "Transcription: the project was replaced; nothing was changed");
+            continue;
+        }
+        let cache = transcript_cache(s);
+        let mut done = pj.cached;
+        for m in outcome.made {
+            // cached only if the audio came from the file itself and the file is still the one
+            // the key describes
+            if let (Some(dir), Some(key)) = (&cache, &m.key)
+                && m.from_file
+                && current_identity(s, m.item) == Some(key.identity)
+                && let Err(e) = crate::transcript_cache::store(dir, key, &m.transcript)
+            {
+                log::warn!("could not cache the transcript of item {}: {e}", m.item.0);
+            }
+            done.push((m.item, m.transcript));
+        }
+        if pj.diarize {
+            zoom_names(s, &mut done);
+        }
+        // an item deleted while the job ran gets no transcript
+        done.retain(|(item, _)| s.project.item(*item).is_some());
+        if done.is_empty() {
+            let msg = match outcome.read_errors.first() {
+                Some(e) => format!("Transcription: could not read the audio: {e}"),
+                None => "Transcription: none of the clips has audio to transcribe".into(),
+            };
+            s.error_toast("transcript.generate", msg);
+            continue;
+        }
+        let words: usize = done.iter().map(|(_, t)| t.words.len()).sum();
+        let n = done.len();
+        match apply(s, done) {
+            Ok(()) => {
+                s.toast(format!("Transcribed {words} words{}", if n == 1 { String::new() } else { format!(" in {n} clips") }));
+                for e in &outcome.read_errors {
+                    s.error_toast("transcript.generate", format!("Transcription skipped {e}"));
+                }
+            }
+            Err(e) => s.error_toast("transcript.generate", format!("Transcription: {e}")),
+        }
+    }
 }
 
 /// Enabled audio placements, including media inside nested sequences, without recursive walks.
@@ -333,10 +740,30 @@ pub(crate) fn auto_transcribe_sequence_clips(s: &mut Session, before: &Project) 
     result.map(|_| ())
 }
 
+/// Largest transcript file `transcript.set` reads (a day of speech is a few tens of MB).
+const MAX_TRANSCRIPT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The transcript in the JSON file at `path`: a transcript object, or `{"transcript": {...}}` (the
+/// parameters of `transcript.set`, as a script would hold them). An agent hands over a long
+/// transcript this way, since a whole recording's words are too large for one command message.
+fn transcript_file(s: &Session, path: &str) -> Result<Value> {
+    let bytes = s.services.read_file_bounded(path, MAX_TRANSCRIPT_FILE_BYTES).map_err(|e| bad("transcript.set", format!("{path}: {e}")))?;
+    let mut v: Value = serde_json::from_slice(&bytes).map_err(|e| bad("transcript.set", format!("{path}: {e}")))?;
+    Ok(match v.get_mut("transcript") {
+        Some(t) if t.is_object() => t.take(),
+        _ => v,
+    })
+}
+
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let item = u64_p(p, "item").map(ItemId).ok_or_else(|| bad("transcript.set", "`item` is required"))?;
     let item = media_item(s, item).ok_or_else(|| bad("transcript.set", "no such media item"))?;
-    let v = p.get("transcript").cloned().ok_or_else(|| bad("transcript.set", "`transcript` is required"))?;
+    let v = match (p.get("transcript"), str_p(p, "path")) {
+        (Some(v), None) => v.clone(),
+        (None, Some(path)) => transcript_file(s, path)?,
+        (Some(_), Some(_)) => return Err(bad("transcript.set", "pass `transcript` or `path`, not both")),
+        (None, None) => return Err(bad("transcript.set", "`transcript` (or `path` of a transcript file) is required")),
+    };
     let mut t: Transcript = serde_json::from_value(v).map_err(|e| bad("transcript.set", e.to_string()))?;
     if t.source.is_empty() {
         t.source = "imported".into();
@@ -584,7 +1011,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "transcript.generate",
             "Transcribe…",
             &["Sequence", "Transcript"],
-            r#"{"items":[id]?,"model":"whisper-base"?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?}"#,
+            r#"{"items":[id]?,"model":"whisper-base"?,"language":"en|auto"?,"diarize":bool?,"maxSpeakers":n?,"background":bool?}"#,
             can_transcribe,
             generate,
             true,
@@ -593,7 +1020,7 @@ pub fn commands() -> Vec<CommandSpec> {
             "transcript.set",
             "Import Transcript",
             &[],
-            r#"{"item":id,"transcript":{"language":str,"speakers":[{"name":str}],"words":[{"text":str,"start":tick,"end":tick,"speaker":n?}]}}"#,
+            r#"{"item":id,"transcript":{"language":str,"speakers":[{"name":str}],"words":[{"text":str,"start":tick,"end":tick,"speaker":n?}]}?,"path":"transcript.json"?}"#,
             always,
             set,
             true,

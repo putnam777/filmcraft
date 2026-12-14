@@ -50,8 +50,8 @@ the control channel and MCP agents can do the same.
 
 | Command | What it does |
 |---|---|
-| `transcript.generate` | Transcribe media items (`items`, else the Project selection, else the media of the sequence's audio clips). Params: `model` (default `whisper-base`), `language` (`auto` = detect), `diarize`, `maxSpeakers`. One undo step. The result lists each item's word count, speakers, language and model (`items`), the items without audio (`skipped`) and the items whose transcript came from the media cache (`cached`). |
-| `transcript.set` | Store a transcript you bring (JSON: `language`, `speakers`, `words` with `text`/`start`/`end`/`speaker`); it is sorted and made well formed. |
+| `transcript.generate` | Transcribe media items (`items`, else the Project selection, else the media of the sequence's audio clips). Params: `model` (default `whisper-base`), `language` (`auto` = detect), `diarize`, `maxSpeakers`. One undo step. The result lists each item's word count, speakers, language and model (`items`), the items without audio (`skipped`) and the items whose transcript came from the media cache (`cached`). With `background: true` it returns at once with the `job` id: the audio is decoded and recognised on a worker thread (`jobs.list` shows the progress, `jobs.cancel` stops it without changing anything) and the transcripts are applied in one undo step when it finishes. The Text panel's Transcribe button and Transcribe Sequence run in the background. |
+| `transcript.set` | Store a transcript you bring (JSON: `language`, `speakers`, `words` with `text`/`start`/`end`/`speaker`); it is sorted and made well formed. Pass it as `transcript`, or give the `path` of a JSON file holding it (a transcript object, or `{"transcript": {...}}`): how an agent hands over a whole recording's words, which are too large for one command message. |
 | `transcript.delete` | Remove transcripts. |
 | `transcript.inspect` | The sequence transcript: words (index, text, sequence times, speaker, clip), paragraphs, speakers, the word at the playhead. |
 | `transcript.search` | Word-index ranges matching a phrase (case and punctuation ignored; the last word may be a prefix). |
@@ -75,10 +75,68 @@ the word and starts the next one after the pause, and silence at the edges is tr
 what `transcript.removePauses` and the extract / lift cuts see. Speakers are labelled by
 clustering per-chunk MFCC statistics (`filmcraft_speech::diarize`); no model is involved.
 
-Both are **optional features**, off by default and never built for the web:
+### Parakeet (fast)
+
+Where the build has the `parakeet` feature and runs on macOS (Apple silicon) or Linux x86-64,
+the default model is **Parakeet TDT 0.6B v3** (`parakeet-tdt-0.6b-v3`; NVIDIA, CC BY 4.0; English
+and 24 more European languages; `filmcraft_speech::parakeet`). It encodes a stretch of audio in
+one pass instead of writing the text a token at a time, so it runs many times faster than Whisper
+on the CPU: a 62-minute two-person call took 6.6 minutes on two cloud CPU cores (9.5x real time),
+and agreed with Zoom's own transcript on 92.7 % of its words (fillers aside), against 90.1 % for
+sherpa-onnx's reference pipeline on the same model.
+
+- It runs on [ONNX Runtime](https://onnxruntime.ai) through `ort` with `load-dynamic`: nothing
+  native is linked at build time. The runtime library is downloaded with the model.
+- The model is sherpa-onnx's int8 ONNX export (GitHub release archive). Download: about 530 MB
+  (the model archive and ONNX Runtime 1.29.0 from Microsoft's GitHub releases); each archive and
+  each unpacked file is checked against its pinned SHA-256 (`models::Archive`), and the archives
+  are deleted after unpacking. ONNX Runtime 1.23 decodes the ends of segments of this export into
+  nonsense, so 1.29 is pinned; Microsoft publishes no 1.29 build for Intel Macs, so Parakeet is
+  not offered there.
+- The audio is cut into 10–25 s pieces at the quietest point, silent pieces are skipped, and
+  each piece gets NeMo's preprocessing (pre-emphasis, 512-point FFT of 25 ms Hann windows every
+  10 ms, 128 Slaney mel bands, log, per-band normalisation) before the encoder; words come from
+  TDT greedy decoding (80 ms frames) and are trimmed against the audio like Whisper's.
+- The Text panel's Transcribe button and Transcribe Sequence download a missing model inside the
+  background job (its first step, with progress), so the first transcription needs no command.
+  `transcript.downloadModel` still downloads ahead of time.
+- Credit: the weights are NVIDIA's (CC BY 4.0, <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3>);
+  the export is by the sherpa-onnx project (Apache-2.0). The model folder keeps the export's
+  README and ONNX Runtime's MIT licence (`ONNXRUNTIME-LICENSE.txt`).
+
+### Speaker labelling
+
+**Zoom recordings.** When a Zoom transcript sits beside the recording (`GMT…_Recording.transcript.vtt`
+next to `GMT…_Recording_1280x720.mp4`, `GMT…_Recording.m4a` or `GMT…_Recording_separate1.m4a`),
+Transcribe takes the speakers from it (`filmcraft_speech::zoom`): every word gets the speaker of the
+Zoom line it falls in, with the participants' names. Zoom knows who spoke from each participant's
+own connection, so this is more reliable than telling voices apart (97–99 % of the words on the
+recordings measured). The file is used only if 80 % of the words fall in or near its lines (a
+transcript of another recording is ignored), and only with speaker labelling on.
+
+**Everything else** is labelled by voice (`filmcraft_speech::diarize`), "Speaker 1", "Speaker 2"…:
+
+1. Chunks with at least 1 s of speech are clustered by their voice statistics with average
+   linkage (built with the nearest-neighbour chain algorithm, so hours with thousands of turns
+   take seconds), cut by distance only.
+2. Clusters under 20 s of speech (and 5 % of it) are folded into the nearest.
+3. Clusters that are not a voice of their own are dissolved, weakest first, their chunks going to
+   the nearest remaining speaker: a split-off of one speaker (the same voice in another mood:
+   silhouette under 0.12) and a scattered mix of quick exchanges ("yeah", "right?": under 10 % of
+   the speech, with under half of its chunks next to another of its own).
+4. Clusters beyond `maxSpeakers` (default 16) are merged, closest mean voices first.
+5. Chunks shorter than 1 s join the speaker whose chunks they are closest to.
+
+Measured against Zoom's speaker names on five recordings: three two-person calls of 30–80 minutes
+came out as exactly two speakers with 95.2–97.5 % of the words attributed correctly (before these
+steps: up to 9 speakers and 84 %); an 11-person, 2 h 15 min session: 93.1 %, with quiet speakers
+whose voices are close to another's merged into it. Speakers can be renamed in the Text panel.
+
+These are **optional features**, off by default and never built for the web:
 
 - `whisper` (on `filmcraft-speech`, `filmcraft-engine`, and the `filmcraft` / `filmcraft-cli`
-  apps, where it also enables downloads): candle inference.
+  apps, where it also enables downloads and, in the apps, Parakeet): candle inference.
+- `parakeet` (on `filmcraft-speech` and `filmcraft-engine`): Parakeet with ONNX Runtime.
 - `download` (`speech-download` on the engine): HTTPS downloads with rustls + RustCrypto and the
   operating system's certificate verifier.
 
@@ -122,7 +180,7 @@ Apple-silicon laptop CPU).
 
 ## Limits
 
-- Transcription runs synchronously inside the command (no background job or progress bar yet).
+- Only the Text panel's Transcribe button and Transcribe Sequence run in the background; transcribing on import or on placing a clip (Settings ▸ Media Analysis & Transcription ▸ Automatically transcribe clips) still runs inside the command.
 - The transcript cache recognises a file by its size and a fingerprint of its first and last MiB
   (the identity relinking uses), not a hash of every byte. A file rewritten in the middle without
   changing its size, length or ends would reuse the old transcript; delete the media cache (or

@@ -372,3 +372,32 @@ fn a_transcript_too_large_for_the_cache_is_kept_in_the_project() {
     assert!(entries(&cache).is_empty(), "an entry the reader refuses was written");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A transcript that comes from the cache, in the background as in the command, still takes the
+/// speakers of a Zoom transcript beside the file (the recording's own transcript names them).
+#[test]
+fn a_cached_transcript_still_takes_zoom_speaker_names() {
+    let dir = tmp_dir("transcript-cache-zoom");
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(dir.join("z")).unwrap();
+    let file = write_wav(&dir.join("z").join("GMT20990101-000000_Recording_1280x720.wav"), 440.0);
+    std::fs::write(
+        dir.join("z").join("GMT20990101-000000_Recording.transcript.vtt"),
+        "WEBVTT\n\n1\n00:00:00.100 --> 00:00:01.100\nJosh Putnam: Hello there.\n",
+    )
+    .unwrap();
+    let (mut first, rec) = project(&cache, "parakeet-tdt-0.6b-v3");
+    let item = import(&mut first, &file);
+    generate(&mut first, item, json!({}));
+    assert_eq!(rec.runs.load(Ordering::SeqCst), 1);
+    for background in [false, true] {
+        let (mut again, rec) = project(&cache, "parakeet-tdt-0.6b-v3");
+        let item = import(&mut again, &file);
+        let r = generate(&mut again, item, json!({"background": background}));
+        assert_eq!(rec.runs.load(Ordering::SeqCst), 0, "from the cache: {r}");
+        assert_eq!(r["cached"], json!([item.0]), "{r}");
+        let t = &again.project.transcripts[&item];
+        assert_eq!(t.speakers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Josh Putnam"], "background {background}");
+        assert!(t.words.iter().all(|w| w.speaker == Some(0)));
+    }
+}

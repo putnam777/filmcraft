@@ -114,3 +114,104 @@ fn transcribe_is_disabled_without_speech_to_text() {
     d.frames(3);
     assert_eq!(d.harness.state().session.history.undo.len(), undo, "nothing ran");
 }
+
+/// A recogniser that runs until it is told to stop (or 20 s pass).
+struct UntilStopped;
+
+impl filmcraft_speech::Transcriber for UntilStopped {
+    fn id(&self) -> String {
+        "until-stopped".into()
+    }
+    fn transcribe(
+        &self,
+        _: &[f32],
+        _: &filmcraft_speech::Options,
+        progress: filmcraft_speech::ProgressFn,
+    ) -> Result<filmcraft_project::Transcript, filmcraft_speech::SpeechError> {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(20) {
+            if !progress(0.5, "Transcribing 50%") {
+                return Err(filmcraft_speech::SpeechError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(filmcraft_project::Transcript::default())
+    }
+}
+
+/// Transcribe runs in the background: the Transcript tab shows its progress and a Stop button
+/// while the interface keeps drawing, and Stop leaves the project as it was.
+#[test]
+fn transcribe_runs_in_the_background_and_can_be_stopped() {
+    let mut d = Driver::demo();
+    d.harness.state_mut().session.transcriber = Some(std::sync::Arc::new(UntilStopped));
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.frames(2);
+    d.ok("ui.click", json!({"id": "text.tab.Transcript"}));
+    d.frames(3);
+    let undo = d.harness.state().session.history.undo.len();
+    d.ok("ui.click", json!({"id": "text.transcript.generate"}));
+    let t0 = std::time::Instant::now();
+    while d.ids("text.transcript.stop").is_empty() {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "no progress was shown");
+        d.frames(1);
+    }
+    assert_eq!(d.ids("text.transcript.progress"), vec!["text.transcript.progress".to_string()]);
+    assert!(d.ids("text.transcript.generate").is_empty(), "Stop replaces Transcribe while it runs");
+    d.ok("ui.click", json!({"id": "text.transcript.stop"}));
+    let t0 = std::time::Instant::now();
+    while d.ids("text.transcript.generate").is_empty() {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "Stop did not end the job");
+        d.frames(1);
+    }
+    let s = &d.harness.state().session;
+    assert!(s.project.transcripts.is_empty(), "nothing was applied");
+    assert_eq!(s.history.undo.len(), undo, "no undo step");
+}
+
+/// The transcript follows the playhead: a jump in the timeline brings the word there into view,
+/// down the list and back up.
+#[test]
+fn transcript_follows_the_playhead() {
+    let mut d = Driver::demo();
+    d.ok("ui.set", json!({"workspace": "Captions and Graphics"}));
+    d.frames(2);
+    d.ok("ui.click", json!({"id": "text.tab.Transcript"}));
+    d.frames(2);
+    // a word every 25 ms over the first A1 clip, a new speaker every 3 words: far more paragraphs
+    // than the list shows
+    let probe = demo_session();
+    let a = probe.active_sequence().unwrap().audio_tracks[0].items[0].clone();
+    let step = filmcraft_time::TICKS_PER_SECOND / 40;
+    let n = (a.duration.0 / step).min(600);
+    assert!(n > 100, "the demo clip is long enough ({n} words)");
+    let words: Vec<Value> = (0..n)
+        .map(|i| json!({"text": format!("w{i}"), "start": a.source_in.0 + i * step, "end": a.source_in.0 + i * step + step * 4 / 5, "speaker": (i / 3) % 2}))
+        .collect();
+    d.ok("engine.execute", json!({"command": "transcript.set", "params": {"item": a.item.0, "transcript": {"language": "en", "speakers": [{"name": "A"}, {"name": "B"}], "words": words}}}));
+    d.frames(3);
+    let rect = |d: &mut Driver, id: &str| -> egui::Rect {
+        let els = d.ok("ui.elements", json!({"prefix": id}));
+        let e = els.as_array().unwrap().iter().find(|e| e["id"] == id).unwrap_or_else(|| panic!("no {id}")).clone();
+        let r = &e["rect"];
+        // [x, y, width, height]
+        let v: Vec<f32> = (0..4).map(|k| r[k].as_f64().unwrap() as f32).collect();
+        egui::Rect::from_min_size(egui::pos2(v[0], v[1]), egui::vec2(v[2], v[3]))
+    };
+    let list = rect(&mut d, "text.transcript.list");
+    let shown = |d: &mut Driver, i: i64| -> bool {
+        let r = rect(d, &format!("text.transcript.word.{i}"));
+        list.contains(r.center())
+    };
+    let last = n - 3;
+    assert!(!shown(&mut d, last), "the end of the transcript starts out of view");
+    // jump near the end of the clip: the word there comes into view
+    d.ok("engine.execute", json!({"command": "playhead.set", "params": {"time": a.start.0 + last * step + step / 3}}));
+    d.frames(4);
+    assert!(shown(&mut d, last), "followed the jump down");
+    assert!(!shown(&mut d, 0));
+    // and back to the start
+    d.ok("engine.execute", json!({"command": "playhead.set", "params": {"time": a.start.0 + step / 3}}));
+    d.frames(4);
+    assert!(shown(&mut d, 0), "followed the jump back up");
+}

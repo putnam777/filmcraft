@@ -19,9 +19,12 @@
 pub mod diarize;
 pub mod mel;
 pub mod models;
+#[cfg(feature = "parakeet")]
+pub mod parakeet;
 pub mod vad;
 #[cfg(feature = "whisper")]
 pub mod whisper;
+pub mod zoom;
 
 use filmcraft_project::Transcript;
 use filmcraft_time::{TICKS_PER_SECOND, Tick};
@@ -79,7 +82,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { language: None, diarize: true, max_speakers: 6 }
+        Self { language: None, diarize: true, max_speakers: 16 }
     }
 }
 
@@ -124,19 +127,23 @@ pub fn load(models_dir: &std::path::Path, id: &str) -> Result<std::sync::Arc<dyn
     if !models::installed(models_dir, m) {
         return Err(SpeechError::NotInstalled(id.into()));
     }
-    #[cfg(feature = "whisper")]
-    {
-        Ok(std::sync::Arc::new(whisper::Whisper::load(&models::model_dir(models_dir, m), m.id)?))
-    }
-    #[cfg(not(feature = "whisper"))]
-    {
-        Err(SpeechError::Unavailable("built without the `whisper` feature".into()))
+    let dir = models::model_dir(models_dir, m);
+    match m.engine {
+        #[cfg(feature = "parakeet")]
+        models::Engine::Parakeet => Ok(std::sync::Arc::new(parakeet::Parakeet::load(&dir, m.id)?)),
+        #[cfg(feature = "whisper")]
+        models::Engine::Whisper => Ok(std::sync::Arc::new(whisper::Whisper::load(&dir, m.id)?)),
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = dir;
+            Err(SpeechError::Unavailable(format!("built without the engine `{}` needs", m.id)))
+        }
     }
 }
 
 /// Whether this build can run speech models.
 pub const fn available() -> bool {
-    cfg!(feature = "whisper")
+    cfg!(feature = "whisper") || models::PARAKEET_PLATFORM
 }
 
 /// Mix a multi-channel buffer down to mono.

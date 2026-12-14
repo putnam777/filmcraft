@@ -5,6 +5,10 @@
 //! FilmCraft or committed to the repository. Every file is pinned to a Hugging Face revision of
 //! OpenAI's own repositories and checked against its SHA-256 before it is used.
 //!
+//! A model can also come as pinned archives (Parakeet: the sherpa-onnx export and ONNX Runtime
+//! from GitHub releases): each archive is checked against its SHA-256, the files the model needs
+//! are unpacked and each checked against its own SHA-256, and the archive is deleted.
+//!
 //! Licence: OpenAI released the Whisper code and model weights under the MIT licence
 //! (<https://github.com/openai/whisper/blob/main/LICENSE>); the safetensors conversions OpenAI
 //! publishes at `huggingface.co/openai/whisper-*` are labelled Apache-2.0. Both are permissive.
@@ -23,6 +27,38 @@ pub struct ModelFile {
     pub size: u64,
 }
 
+/// One file unpacked from an [`Archive`]: its path inside the archive, the name it gets in the
+/// model folder, and its pinned SHA-256 and size.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Member {
+    pub path: &'static str,
+    pub name: &'static str,
+    pub sha256: &'static str,
+    pub size: u64,
+}
+
+/// How an [`Archive`] is compressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Compression {
+    Bzip2,
+    Gzip,
+}
+
+/// A pinned archive of a model, of which only `members` are kept.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Archive {
+    pub file: ModelFile,
+    pub compression: Compression,
+    pub members: &'static [Member],
+}
+
+/// The recogniser a model runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Engine {
+    Whisper,
+    Parakeet,
+}
+
 /// A downloadable speech model.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct ModelInfo {
@@ -37,11 +73,14 @@ pub struct ModelInfo {
     /// Human-readable source page.
     pub source: &'static str,
     pub files: &'static [ModelFile],
+    pub archives: &'static [Archive],
+    pub engine: Engine,
 }
 
 impl ModelInfo {
+    /// Bytes to download.
     pub fn size(&self) -> u64 {
-        self.files.iter().map(|f| f.size).sum()
+        self.files.iter().map(|f| f.size).sum::<u64>() + self.archives.iter().map(|a| a.file.size).sum::<u64>()
     }
 }
 
@@ -97,6 +136,8 @@ static CATALOGUE: &[ModelInfo] = &[
                 151061672
             ),
         ],
+        archives: &[],
+        engine: Engine::Whisper,
     },
     ModelInfo {
         id: "whisper-base",
@@ -137,6 +178,8 @@ static CATALOGUE: &[ModelInfo] = &[
                 290403936
             ),
         ],
+        archives: &[],
+        engine: Engine::Whisper,
     },
     ModelInfo {
         id: "whisper-small",
@@ -177,18 +220,158 @@ static CATALOGUE: &[ModelInfo] = &[
                 966995080
             ),
         ],
+        archives: &[],
+        engine: Engine::Whisper,
     },
 ];
 
-/// The default model.
-pub const DEFAULT_MODEL: &str = "whisper-base";
+/// Whether this build runs Parakeet here: the `parakeet` feature, on a platform ONNX Runtime is
+/// pinned for (macOS on Apple silicon, Linux x86-64; Microsoft publishes no 1.29 build for Intel Macs).
+pub const PARAKEET_PLATFORM: bool =
+    cfg!(all(feature = "parakeet", any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64"))));
 
+/// The id of the Parakeet model.
+pub const PARAKEET: &str = "parakeet-tdt-0.6b-v3";
+
+/// The default model: Parakeet where this build runs it (much faster), else Whisper base.
+pub const DEFAULT_MODEL: &str = if PARAKEET_PLATFORM { PARAKEET } else { "whisper-base" };
+
+const PARAKEET_LICENSE: &str = "CC BY 4.0 (NVIDIA parakeet-tdt-0.6b-v3 weights; ONNX export by sherpa-onnx, Apache-2.0); ONNX Runtime: MIT";
+
+macro_rules! gh {
+    ($path:literal, $name:literal, $sha:literal, $size:expr) => {
+        ModelFile { name: $name, url: concat!("https://github.com/", $path), sha256: $sha, size: $size }
+    };
+}
+
+/// ONNX Runtime 1.29.0 for this platform (Microsoft's release archives on GitHub). 1.29 or later:
+/// with 1.23 this int8 export decodes the ends of segments into nonsense ("higher higher hig").
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ONNX_RUNTIME: Archive = Archive {
+    file: gh!(
+        "microsoft/onnxruntime/releases/download/v1.29.0/onnxruntime-osx-arm64-1.29.0.tgz",
+        "onnxruntime.tgz",
+        "d0706fc34f315d8c88639d0a8c81f2e09e815f282cabed3493c06a054352cf92",
+        41578864
+    ),
+    compression: Compression::Gzip,
+    members: &[
+        Member {
+            path: "./onnxruntime-osx-arm64-1.29.0/lib/libonnxruntime.1.29.0.dylib",
+            name: "libonnxruntime.dylib",
+            sha256: "68f6e54e695583adc371aef610ec4abb1ffaa3df656582922de7690f7e2000eb",
+            size: 43184400,
+        },
+        Member {
+            path: "./onnxruntime-osx-arm64-1.29.0/LICENSE",
+            name: "ONNXRUNTIME-LICENSE.txt",
+            sha256: "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+            size: 1073,
+        },
+    ],
+};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const ONNX_RUNTIME: Archive = Archive {
+    file: gh!(
+        "microsoft/onnxruntime/releases/download/v1.29.0/onnxruntime-linux-x64-1.29.0.tgz",
+        "onnxruntime.tgz",
+        "c3fddc4f139a045b0c4902c57410f0694f1c2fdf9b6939fbe38b1aeae7cd14ba",
+        11082880
+    ),
+    compression: Compression::Gzip,
+    members: &[
+        Member {
+            path: "onnxruntime-linux-x64-1.29.0/lib/libonnxruntime.so.1.29.0",
+            name: "libonnxruntime.so",
+            sha256: "5715f06d8992ca8eeeddcce43df3a7d38f97d537052126f558e912cb312460ca",
+            size: 28497752,
+        },
+        Member {
+            path: "onnxruntime-linux-x64-1.29.0/LICENSE",
+            name: "ONNXRUNTIME-LICENSE.txt",
+            sha256: "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c",
+            size: 1073,
+        },
+    ],
+};
+
+/// parakeet-tdt-0.6b-v3 (int8) as exported to ONNX by sherpa-onnx (its GitHub release archive).
+const PARAKEET_MODEL: Archive = Archive {
+    file: gh!(
+        "k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
+        "parakeet.tar.bz2",
+        "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
+        487211443
+    ),
+    compression: Compression::Bzip2,
+    members: &[
+        Member {
+            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/encoder.int8.onnx",
+            name: "encoder.int8.onnx",
+            sha256: "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479",
+            size: 652282294,
+        },
+        Member {
+            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/decoder.int8.onnx",
+            name: "decoder.int8.onnx",
+            sha256: "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
+            size: 11845274,
+        },
+        Member {
+            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/joiner.int8.onnx",
+            name: "joiner.int8.onnx",
+            sha256: "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98",
+            size: 6355277,
+        },
+        Member {
+            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/tokens.txt",
+            name: "tokens.txt",
+            sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+            size: 93939,
+        },
+        Member {
+            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/README.md",
+            name: "README.md",
+            sha256: "701a3375e3fe77308d280c673d34146162d2f1602b44f97d99086e3f537a1119",
+            size: 4905,
+        },
+    ],
+};
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))]
+const PARAKEET_ARCHIVES: &[Archive] = &[PARAKEET_MODEL, ONNX_RUNTIME];
+#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64"))))]
+const PARAKEET_ARCHIVES: &[Archive] = &[PARAKEET_MODEL];
+
+const PARAKEET_INFO: ModelInfo = ModelInfo {
+    id: PARAKEET,
+    name: "Parakeet TDT 0.6B v3 (fast; English + 24 European languages)",
+    multilingual: true,
+    description: "600 M parameters. Many times faster than Whisper on the CPU, with word times; \
+        English and 24 European languages (no language detection result).",
+    license: PARAKEET_LICENSE,
+    license_url: "https://creativecommons.org/licenses/by/4.0/",
+    author: "NVIDIA (weights); sherpa-onnx (ONNX export); Microsoft (ONNX Runtime)",
+    source: "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+    files: &[],
+    archives: PARAKEET_ARCHIVES,
+    engine: Engine::Parakeet,
+};
+
+/// Every model this build offers: the Whisper models, and Parakeet where this build runs it.
 pub fn catalogue() -> &'static [ModelInfo] {
-    CATALOGUE
+    static ALL: std::sync::OnceLock<Vec<ModelInfo>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut v = CATALOGUE.to_vec();
+        if PARAKEET_PLATFORM {
+            v.insert(0, PARAKEET_INFO);
+        }
+        v
+    })
 }
 
 pub fn find(id: &str) -> Option<&'static ModelInfo> {
-    CATALOGUE.iter().find(|m| m.id == id)
+    catalogue().iter().find(|m| m.id == id)
 }
 
 /// Where model `m` lives under `models_dir`.
@@ -205,7 +388,11 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn valid_file(path: &Path, file: &ModelFile) -> bool {
-    if !valid_name(file.name) || !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == file.size) {
+    valid_artifact(path, file.name, file.sha256, file.size)
+}
+
+fn valid_artifact(path: &Path, name: &str, sha256: &str, size: u64) -> bool {
+    if !valid_name(name) || !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == size) {
         return false;
     }
     let Ok(mut input) = std::fs::File::open(path) else { return false };
@@ -213,19 +400,25 @@ fn valid_file(path: &Path, file: &ModelFile) -> bool {
     if std::io::copy(&mut input, &mut hasher).is_err() {
         return false;
     }
-    format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(file.sha256)
+    format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(sha256)
+}
+
+/// Every file `archive` unpacks is in `dir` and matches its pinned size and SHA-256.
+fn archive_installed(dir: &Path, archive: &Archive) -> bool {
+    archive.members.iter().all(|m| valid_artifact(&dir.join(m.name), m.name, m.sha256, m.size))
 }
 
 /// All files present and matching their pinned size and SHA-256.
 pub fn installed(models_dir: &Path, m: &ModelInfo) -> bool {
     let d = model_dir(models_dir, m);
-    m.files.iter().all(|f| valid_file(&d.join(f.name), f))
+    m.files.iter().all(|f| valid_file(&d.join(f.name), f)) && m.archives.iter().all(|a| archive_installed(&d, a))
 }
 
 /// Bytes still to download for `m` (files already present are skipped).
 pub fn missing_bytes(models_dir: &Path, m: &ModelInfo) -> u64 {
     let d = model_dir(models_dir, m);
-    m.files.iter().filter(|f| !valid_file(&d.join(f.name), f)).map(|f| f.size).sum()
+    m.files.iter().filter(|f| !valid_file(&d.join(f.name), f)).map(|f| f.size).sum::<u64>()
+        + m.archives.iter().filter(|a| !archive_installed(&d, a)).map(|a| a.file.size).sum::<u64>()
 }
 
 /// The tokenizer shared by the multilingual models has one checksum.
@@ -243,7 +436,77 @@ pub type DownloadProgress<'a> = &'a mut dyn FnMut(u64, u64, &str) -> bool;
 /// verifier.
 #[cfg(feature = "download")]
 pub fn download(models_dir: &Path, m: &ModelInfo, progress: DownloadProgress) -> Result<(), crate::SpeechError> {
-    download_files(&model_dir(models_dir, m), m.files, progress)
+    let dir = model_dir(models_dir, m);
+    download_files(&dir, m.files, progress)?;
+    // archives: the bytes of the ones still to unpack count towards one total
+    let todo: Vec<&Archive> = m.archives.iter().filter(|a| !archive_installed(&dir, a)).collect();
+    let total: u64 = todo.iter().map(|a| a.file.size).sum();
+    let mut done = 0u64;
+    for a in todo {
+        let size = a.file.size;
+        download_files(&dir, std::slice::from_ref(&a.file), &mut |got, _, name| progress(done + got, total, name))?;
+        let archive = dir.join(a.file.name);
+        let unpacked = unpack(&archive, a, &dir);
+        let _ = std::fs::remove_file(&archive);
+        unpacked?;
+        done += size;
+    }
+    Ok(())
+}
+
+/// Unpack the `members` of `archive` (already checked) into `dir`, each through `<name>.part`,
+/// checked against its SHA-256 and size, then renamed into place. Other entries are skipped.
+#[cfg(feature = "download")]
+fn unpack(path: &Path, archive: &Archive, dir: &Path) -> Result<(), crate::SpeechError> {
+    use crate::SpeechError;
+    use std::io::{Read, Write};
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let reader: Box<dyn Read> = match archive.compression {
+        Compression::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
+        Compression::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+    };
+    let mut tar = tar::Archive::new(reader);
+    let mut found = 0usize;
+    for entry in tar.entries().map_err(|e| SpeechError::Download(format!("{}: {e}", archive.file.name)))? {
+        let mut entry = entry.map_err(|e| SpeechError::Download(format!("{}: {e}", archive.file.name)))?;
+        let inner = entry.path().map_err(|e| SpeechError::Download(e.to_string()))?.to_string_lossy().into_owned();
+        let Some(m) = archive.members.iter().find(|m| m.path == inner || m.path.trim_start_matches("./") == inner.trim_start_matches("./")) else { continue };
+        if !valid_name(m.name) {
+            return Err(SpeechError::Download(format!("invalid model artifact name: {:?}", m.name)));
+        }
+        let part = dir.join(format!("{}.part", m.name));
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&part)?);
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut got = 0u64;
+        loop {
+            let n = entry.read(&mut buf).map_err(|e| SpeechError::Download(format!("{}: {e}", m.name)))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            got += n as u64;
+        }
+        out.flush()?;
+        drop(out);
+        let sha: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if sha != m.sha256 || got != m.size {
+            let _ = std::fs::remove_file(&part);
+            return Err(SpeechError::Download(format!("{}: checksum mismatch (got {sha}, {got} bytes; expected {}, {} bytes)", m.name, m.sha256, m.size)));
+        }
+        std::fs::rename(&part, dir.join(m.name))?;
+        found += 1;
+    }
+    if found < archive.members.len() {
+        return Err(SpeechError::Download(format!(
+            "{}: {} of {} files were not in the archive",
+            archive.file.name,
+            archive.members.len() - found,
+            archive.members.len()
+        )));
+    }
+    Ok(())
 }
 
 /// [`download`] for any pinned file list (the neural voices use it too): missing files of
@@ -325,6 +588,13 @@ mod tests {
         assert!(find(DEFAULT_MODEL).is_some());
         for m in catalogue() {
             assert!(m.size() > 100_000_000, "{}", m.id);
+            for a in m.archives {
+                assert!(a.file.url.starts_with("https://github.com/"), "{}", a.file.url);
+                assert_eq!(a.file.sha256.len(), 64);
+                for mem in a.members {
+                    assert!(valid_name(mem.name) && mem.sha256.len() == 64 && mem.size > 0, "{}", mem.name);
+                }
+            }
             for f in m.files {
                 assert!(f.url.starts_with("https://huggingface.co/openai/whisper-"), "{}", f.url);
                 assert!(f.url.contains("/resolve/") && f.url.ends_with(f.name));
@@ -372,6 +642,8 @@ mod tests {
             author: "",
             source: "",
             files: FILES,
+            archives: &[],
+            engine: Engine::Whisper,
         };
         let root = tempfile::tempdir().unwrap();
         let directory = model_dir(root.path(), &model);
