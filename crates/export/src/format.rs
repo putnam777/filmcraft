@@ -358,9 +358,16 @@ pub struct ExportSettings {
     /// before it existed (the struct's `serde(default)` takes it from [`Default`]).
     pub faster_hardware_encoding: bool,
     /// Composite the exported frames on the GPU instead of the CPU reference renderer (Export ▸
-    /// GPU rendering: Auto / Off, Off by default). Off = the CPU reference renderer exactly.
+    /// GPU rendering: Auto / Off; Auto by default on macOS, Off elsewhere, see [`GpuRendering`]).
+    /// Off = the CPU reference renderer exactly.
     #[serde(default)]
     pub gpu_rendering: GpuRendering,
+    /// GPU renderers of a GPU export, which is also how many frames are composited at once
+    /// (0 = automatic: 4, fewer on a machine with fewer cores; at most 16). More keep
+    /// more cores busy feeding the GPU, at one renderer's GPU memory each. The output does not
+    /// depend on it.
+    #[serde(default)]
+    pub gpu_renderers: u32,
     /// VBR maximum bitrate (None = 1.5 × target).
     pub max_bitrate_kbps: Option<u32>,
     /// Adaptive bitrate (the Match Source presets): bits per pixel per frame; replaces
@@ -482,7 +489,8 @@ impl Default for ExportSettings {
             spatial_aq: false,
             hardware_encoding: HardwareEncoding::default(),
             faster_hardware_encoding: true,
-            gpu_rendering: GpuRendering::Off,
+            gpu_rendering: GpuRendering::default(),
+            gpu_renderers: 0,
             max_bitrate_kbps: None,
             adaptive_bitrate: None,
             keyframe_distance: None,

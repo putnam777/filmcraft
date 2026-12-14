@@ -91,14 +91,22 @@ pub enum HardwareEncoding {
 /// way. On an effects-heavy edit it exports 2.4× (1080p) to 3.2× (4K) faster, and a single plain
 /// clip takes the same time (`docs/performance.md`). The GPU matches the CPU within the
 /// compositor's parity tolerance, not bit for bit, so an export's bytes can depend on the
-/// machine's GPU. Off = the CPU reference renderer, byte-reproducible everywhere; Off is the
-/// default (opt-in per export) until GPU export has been measured on Windows and macOS.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// machine's GPU. Off = the CPU reference renderer, byte-reproducible everywhere. The default is
+/// Auto on macOS, where it was measured on Apple silicon (M2 Max, 1080p HEVC from a 720p Zoom
+/// edit with a logo, crop and transitions, fresh ranges so no decoded frame was cached, app
+/// restarted between runs: about 63 → 215 fps, frames within ±1 code value of the CPU apart from
+/// encoder noise), and Off elsewhere until GPU export has been measured on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GpuRendering {
     Auto,
-    #[default]
     Off,
+}
+
+impl Default for GpuRendering {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") { GpuRendering::Auto } else { GpuRendering::Off }
+    }
 }
 
 /// Bitrate encoding of bitrate-driven codecs (H.264).

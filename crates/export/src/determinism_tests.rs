@@ -141,6 +141,56 @@ fn rendering_ahead_does_not_change_the_file() {
 }
 
 #[test]
+fn preparing_audio_ahead_does_not_change_the_file() {
+    // 76 frames: groups end at 16, 32, 48 and 64, after the container opens, and a partial one
+    use crate::settings::AudioCodec;
+    use crate::tests::project_of;
+    let cases = [
+        (Format::H264, "mp4", AudioCodec::Auto),
+        (Format::ProRes, "mov", AudioCodec::Auto),
+        (Format::Mjpeg, "mov", AudioCodec::Flac),
+        (Format::MxfOp1a, "mxf", AudioCodec::Auto),
+    ];
+    for (format, ext, codec) in cases {
+        let settings = |name: &str| {
+            let mut s = ExportSettings { format, path: tmp(&format!("aa-{}-{name}.{ext}", format.id())), ..Default::default() };
+            s.audio.codec = codec;
+            s
+        };
+        // `batches` gives the frames of each step in turn (the exporter may cut a batch it rendered ahead)
+        let run = |name: &str, threads: usize, batches: &[i64], overlap: bool| {
+            let (p, seq, m) = project_of(76);
+            let s = settings(name);
+            pool(threads).install(|| {
+                let prog = Progress::default();
+                let mut ex = Exporter::new(p, seq, &s, &prog).unwrap();
+                ex.set_overlap(overlap);
+                for k in 0.. {
+                    ex.set_batch(batches[k % batches.len()]);
+                    if matches!(ex.step(&m, &prog).unwrap(), Step::Done(_)) {
+                        break;
+                    }
+                }
+                assert_eq!(prog.done.load(Ordering::Relaxed), 76);
+                (std::fs::read(&s.path).unwrap(), ex.groups_ahead())
+            })
+        };
+        let (reference, ahead) = run("off", 3, &[7], false);
+        assert_eq!(ahead, 0, "{}: nothing is prepared ahead without overlap", format.label());
+        for (threads, batches) in [(2, &[1][..]), (3, &[5]), (4, &[16]), (5, &[3, 11, 2, 17])] {
+            let (other, ahead) = run(&format!("{threads}-{}", batches[0]), threads, batches, true);
+            assert!(ahead > 0, "{}: no audio was prepared ahead with batches {batches:?}", format.label());
+            if format.is_mxf() {
+                // MXF stamps the time and path into its package ids: same layout, not same bytes
+                assert_eq!(reference.len(), other.len(), "{}: audio prepared ahead ({threads} cores, batches {batches:?}) changes the file", format.label());
+            } else {
+                assert!(reference == other, "{}: audio prepared ahead ({threads} cores, batches {batches:?}) gives a different file", format.label());
+            }
+        }
+    }
+}
+
+#[test]
 fn rendering_ahead_in_a_two_pass_export() {
     let settings = |name: &str| ExportSettings {
         format: Format::H264,

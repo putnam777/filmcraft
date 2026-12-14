@@ -61,6 +61,19 @@ impl Geometry {
     }
 }
 
+/// GPU renderers of an export when `gpu_renderers` is 0 (automatic).
+pub(crate) const DEFAULT_GPU_RENDERERS: usize = 4;
+/// Most GPU renderers an export takes, whatever it asks for (each holds its own GPU memory).
+pub(crate) const MAX_GPU_RENDERERS: usize = 16;
+
+/// How many GPU renderers an export on `threads` threads takes: `requested` (0 = automatic) is
+/// capped by the threads, since a pool admits no more frame tasks than it has renderers and no
+/// more run at once than there are threads, and kept within 2 ..= [`MAX_GPU_RENDERERS`].
+pub(crate) fn gpu_renderer_count(requested: u32, threads: usize) -> usize {
+    let want = if requested == 0 { DEFAULT_GPU_RENDERERS } else { usize::try_from(requested).unwrap_or(MAX_GPU_RENDERERS) };
+    want.min(threads).clamp(2, MAX_GPU_RENDERERS)
+}
+
 /// GPU renderers shared by the export workers: a worker takes a free one for a frame and puts it
 /// back (a single renderer behind a mutex made the workers queue, GPU export ~20 % slower than CPU).
 struct RendererPool {
@@ -225,9 +238,10 @@ impl Pipeline {
         let renderer = if settings.gpu_rendering == GpuRendering::Off {
             None
         } else {
-            // Four renderers: as fast as one per worker (measured on 16 threads, where more only
-            // contend for memory bandwidth in the read-back), with a quarter of the GPU memory.
-            let count = rayon::current_num_threads().clamp(2, 4);
+            // Four renderers by default: as fast as one per worker (measured on 16 threads, where
+            // more only contend for memory bandwidth in the read-back), with a quarter of the GPU
+            // memory. `gpu_renderers` asks for another count (tuning, benchmarks).
+            let count = gpu_renderer_count(settings.gpu_renderers, rayon::current_num_threads());
             let mut list = Vec::with_capacity(count);
             for _ in 0..count {
                 if let Some(r) = take_frame_renderer() {
@@ -631,5 +645,26 @@ mod overlay_budget_tests {
         let out = resample(&src, 6000, 1);
         assert_eq!((out.w, out.h), (6000, 1));
         assert!(out.px.iter().all(|v| (v - 0.5).abs() < 1e-4));
+    }
+}
+
+#[cfg(test)]
+mod gpu_renderer_count_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_is_four_capped_by_the_threads_but_never_under_two() {
+        assert_eq!(gpu_renderer_count(0, 16), DEFAULT_GPU_RENDERERS);
+        assert_eq!(gpu_renderer_count(0, 3), 3);
+        assert_eq!(gpu_renderer_count(0, 1), 2);
+    }
+
+    #[test]
+    fn a_requested_count_is_kept_within_the_threads_and_the_maximum() {
+        assert_eq!(gpu_renderer_count(8, 12), 8);
+        assert_eq!(gpu_renderer_count(8, 6), 6);
+        assert_eq!(gpu_renderer_count(1, 12), 2);
+        assert_eq!(gpu_renderer_count(64, 64), MAX_GPU_RENDERERS);
+        assert_eq!(gpu_renderer_count(u32::MAX, 64), MAX_GPU_RENDERERS);
     }
 }

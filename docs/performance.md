@@ -212,9 +212,14 @@ Every Auto row rendered all its frames on the GPU, without fallbacks.
 
 On a plain clip the export is decoding- and encoding-bound and both take the same time; with
 layers and effects the GPU is 2.4× (1080p) to 3.2× (4K) faster, with a third to a quarter of the
-CPU. GPU rendering is nevertheless **Off by default** (opt-in per export) until it has been
-measured on Windows and macOS: the GPU result matches the CPU within the compositor's parity
-tolerance, not bit for bit, and Off keeps exports byte-reproducible on every machine. (The 4K row used the same scene with the sequence, clip and positions scaled to 4K.)
+CPU. GPU rendering is **Auto by default on macOS**: measured on an M2 Max (1080p HEVC from a 720p
+Zoom edit with a logo, a crop and transitions, each run on a range no earlier run had decoded) it
+exported about 215 fps against 63 fps on the CPU (3.4×, clean runs on a freshly started app), with frames within one code value of the CPU
+apart from encoder noise. A range exported a second time runs faster because its decoded frames are still cached, and a
+second export running at the same time slows both, so compare single runs on fresh ranges. Elsewhere it stays **Off by
+default** (opt-in per export) until it has been measured on Windows: the GPU result matches the
+CPU within the compositor's parity tolerance, not bit for bit, and Off keeps exports
+byte-reproducible. (The 4K row used the same scene with the sequence, clip and positions scaled to 4K.)
 
 ### On a laptop with integrated and discrete graphics
 

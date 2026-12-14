@@ -1139,6 +1139,18 @@ fn max_threads_reaches_the_export_settings() {
     assert!(settings_of(json!({"format": "mjpeg", "path": "out.mov", "settings": {"maxThread": 2}})).is_err(), "a misspelt setting is refused, not ignored");
 }
 
+/// `gpuRenderers` (GPU renderers, i.e. frames composited at once) reaches the export settings
+/// from the command parameters, as a flat parameter or inside `settings`.
+#[test]
+fn gpu_renderers_is_a_setting_of_the_json_interface() {
+    let session = Session::default();
+    let settings_of = |params: Value| crate::export_tools::settings_from_params(&session, &params, "file.exportMedia").map(|(_, s)| s);
+    assert_eq!(settings_of(json!({"format": "mjpeg", "path": "out.mov"})).unwrap().gpu_renderers, 0, "automatic unless asked");
+    assert_eq!(settings_of(json!({"format": "mjpeg", "path": "out.mov", "gpuRenderers": 8})).unwrap().gpu_renderers, 8);
+    assert_eq!(settings_of(json!({"format": "mjpeg", "path": "out.mov", "settings": {"gpuRenderers": 6}})).unwrap().gpu_renderers, 6);
+    assert!(settings_of(json!({"format": "mjpeg", "path": "out.mov", "gpuRenderers": -1})).is_err(), "a negative count is refused");
+}
+
 #[test]
 fn cqp_multipass_spatial_aq_and_lookahead_flat_params_reach_export_settings() {
     filmcraft_export::register_cqp_probe(filmcraft_export::Format::Hevc, || true);

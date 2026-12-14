@@ -53,6 +53,15 @@
 //!   old peak plus at most the finished frames of the batch being encoded (half the budget,
 //!   256 MiB); a 4K HDR export (100 MB a frame) runs 2-frame batches and 4K SDR 8-frame ones instead of 16. Frames are
 //!   dropped as soon as they are encoded.
+//! * **Audio ahead.** The audio of a batch (the mix of each [`INTERLEAVE`] group that ends in it,
+//!   and its AAC / FLAC encode) is prepared on the pool too: while the calling thread encodes batch
+//!   *k*, a second task pulls and encodes the audio of batch *k+1* and keeps it in `audio_ahead`,
+//!   so the calling thread only writes it to the container. The groups and the order of the pulls
+//!   and encodes are the same, so the bytes do not change. It starts once the container is open
+//!   (opening it reads the audio settings and encoder), the analysis pass of a two-pass export has
+//!   no audio, and the sequential path (the web) prepares each batch's audio itself, as before.
+//!   Prepared audio is keyed by group end, not by batch, so a batch that is cut differently later
+//!   (a prefetch rendered again) still finds it.
 //! * **Two-pass** exports overlap in the analysis pass (encode only) and in the real pass; the
 //!   prefetch never runs past the end of a pass.
 //! * **Timers.** `Render` and `Encode` are wall times of work that now runs at the same time, so
@@ -72,7 +81,7 @@ use rayon::prelude::*;
 use crate::audio_out::AudioOut;
 use crate::mxf_out::{MxfMux, MxfSetup};
 use crate::pipeline::Pipeline;
-use crate::settings::{AudioCodec, BitrateMode, HardwareEncoding};
+use crate::settings::{AudioCodec, BitrateMode, HardwareEncoding, SampleFormat};
 use crate::{
     AudioEncoder, ColorSignal, EncodedPacket, EncoderFactory, EncoderFrame, ExportError, ExportSettings, Format, H264Pass, Out, PrepareAhead, Progress, Report,
     Result, Stage, VideoEncoder, audio_factories, export_range, frame_span, note_stage, take_hw_encode_decline, timed, video_factories,
@@ -134,12 +143,49 @@ fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider,
     (!pending.load(Ordering::Relaxed)).then_some(frames)
 }
 
-/// What encoding a batch came to.
-enum Encoded {
-    Done,
-    /// Audio media was not ready: nothing was encoded, run the batch again.
-    Pending,
+/// The audio of one [`INTERLEAVE`] group, ready for the container.
+enum PreparedAudio {
+    /// Nothing to write.
+    None,
+    /// Planar samples (MXF writes them itself).
+    Planar(Vec<Vec<f32>>),
+    /// Encoded access units (AAC / FLAC) or one PCM sample, with their durations.
+    Units(Vec<(Vec<u8>, u32)>),
 }
+
+/// The ends of the [`INTERLEAVE`] groups (frames numbered from the sequence, the group being the
+/// frames before the end) that end in `from + 1 ..= end`, for an export starting at `f0`.
+fn group_ends(f0: i64, from: i64, end: i64) -> Vec<i64> {
+    (from + 1..=end).filter(|&g| (g - f0) % INTERLEAVE == 0).collect()
+}
+
+/// Encode a mixed buffer for the container: MXF (`mxf`) takes planar samples, an MP4 / MOV track
+/// the access units of `aenc`, or little-endian PCM (as its `lpcm` / `sowt` description says).
+fn prepare_audio(planar: Option<Vec<Vec<f32>>>, mxf: bool, aenc: Option<&mut Box<dyn AudioEncoder>>, pcm_format: SampleFormat) -> Result<PreparedAudio> {
+    let Some(buf) = planar else { return Ok(PreparedAudio::None) };
+    if mxf {
+        return Ok(PreparedAudio::Planar(buf));
+    }
+    let n = buf.first().map_or(0, Vec::len);
+    if n == 0 {
+        return Ok(PreparedAudio::None);
+    }
+    Ok(PreparedAudio::Units(match aenc {
+        Some(a) => {
+            let d = a.frame_size();
+            a.encode(&buf)?.into_iter().map(|au| (au, d)).collect()
+        }
+        None => {
+            let mut pcm = Vec::new();
+            crate::pcm::encode(crate::pcm::PcmContainer::Wav, &crate::audio_out::interleave(&buf), pcm_format, &mut pcm);
+            vec![(pcm, n as u32)]
+        }
+    }))
+}
+
+/// What the task that prepares the next batch's audio came to: the groups (by end frame) or an
+/// error, and whether a source was not ready.
+type AudioPrepared = (Result<Vec<(i64, PreparedAudio)>>, bool);
 
 /// What one [`Exporter::step`] did.
 #[derive(Debug)]
@@ -169,6 +215,14 @@ pub struct Exporter {
     ahead: Option<Ahead>,
     /// Steps that rendered a batch alongside the encoding of the previous one.
     overlapped_steps: u64,
+    /// The audio of the groups ending in `next + 1 ..= audio_upto`, pulled and encoded ahead
+    /// (see the module docs), in order.
+    audio_ahead: std::collections::VecDeque<(i64, PreparedAudio)>,
+    /// The audio of every group ending at or before this frame has been pulled.
+    audio_upto: i64,
+    /// Groups whose audio was prepared ahead so far.
+    #[cfg(test)]
+    groups_ahead: u64,
     brand: Brand,
     venc: Box<dyn VideoEncoder>,
     aenc: Option<Box<dyn AudioEncoder>>,
@@ -330,6 +384,10 @@ impl Exporter {
             budget: IN_FLIGHT_BUDGET,
             ahead: None,
             overlapped_steps: 0,
+            audio_ahead: std::collections::VecDeque::new(),
+            audio_upto: f0,
+            #[cfg(test)]
+            groups_ahead: 0,
             brand,
             venc,
             aenc,
@@ -391,6 +449,12 @@ impl Exporter {
         self.ahead.as_ref().map_or(0, |a| a.frames.len())
     }
 
+    /// Groups whose audio was prepared alongside the encoding of an earlier batch.
+    #[cfg(test)]
+    pub(crate) fn groups_ahead(&self) -> u64 {
+        self.groups_ahead
+    }
+
     /// Frames in the next batch, bounded before Rayon can steal nested frame tasks.
     fn batch_len(&self) -> i64 {
         let batch = self.pipe.render_batch_limit(self.batch);
@@ -401,35 +465,64 @@ impl Exporter {
         self.pipe.rate.tick_of(f).to_units_floor(sr as i64)
     }
 
-    fn write_audio(&mut self, planar: Option<Vec<Vec<f32>>>) -> Result<()> {
-        if let Some(m) = self.mxf.as_mut() {
-            return match planar {
-                Some(buf) => m.write_audio(&buf),
-                None => Ok(()),
-            };
-        }
-        let (Some(at), Some(buf)) = (self.at, planar) else { return Ok(()) };
-        let n = buf.first().map_or(0, Vec::len);
-        if n == 0 {
-            return Ok(());
-        }
-        let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
-        match self.aenc.as_mut() {
-            Some(a) => {
-                for au in a.encode(&buf)? {
-                    mux.write_sample(at, WriteSample { data: &au, duration: a.frame_size(), composition_offset: 0, is_sync: true })
+    /// Write one group's prepared audio to the container.
+    fn write_audio(&mut self, audio: PreparedAudio) -> Result<()> {
+        match audio {
+            PreparedAudio::None => Ok(()),
+            PreparedAudio::Planar(buf) => match self.mxf.as_mut() {
+                Some(m) => m.write_audio(&buf),
+                None => Err(ExportError::Encode("internal: planar audio without an MXF writer".into())),
+            },
+            PreparedAudio::Units(units) => {
+                let Some(at) = self.at else { return Ok(()) };
+                let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
+                for (data, duration) in units {
+                    mux.write_sample(at, WriteSample { data: &data, duration, composition_offset: 0, is_sync: true })
                         .map_err(|e| ExportError::Io(e.to_string()))?;
                 }
-            }
-            None => {
-                // little-endian, like the track's `lpcm` / `sowt` description says
-                let mut pcm = Vec::new();
-                crate::pcm::encode(crate::pcm::PcmContainer::Wav, &crate::audio_out::interleave(&buf), self.settings.audio.sample_format(), &mut pcm);
-                mux.write_sample(at, WriteSample { data: &pcm, duration: n as u32, composition_offset: 0, is_sync: true })
-                    .map_err(|e| ExportError::Io(e.to_string()))?;
+                Ok(())
             }
         }
-        Ok(())
+    }
+
+    /// The audio of the groups ending in `f + 1 ..= end`, in order: what was prepared ahead, then
+    /// the rest pulled and encoded here. `None` when a source was not ready (nothing is encoded:
+    /// the pulls happen before the encodes, as they always did).
+    fn batch_audio(&mut self, f: i64, end: i64, sources: &dyn SourceProvider) -> Result<Option<Vec<PreparedAudio>>> {
+        let mut out = Vec::new();
+        while self.audio_ahead.front().is_some_and(|&(g, _)| g <= end) {
+            if let Some((g, a)) = self.audio_ahead.pop_front() {
+                if g <= f {
+                    return Err(ExportError::Encode("internal: audio prepared for an earlier batch".into()));
+                }
+                out.push(a);
+            }
+        }
+        let ends = group_ends(self.f0, self.audio_upto.max(f), end);
+        let Some(sr) = self.audio.as_ref().map(|a| a.sr) else {
+            out.extend(ends.iter().map(|_| PreparedAudio::None));
+            self.audio_upto = self.audio_upto.max(end);
+            return Ok(Some(out));
+        };
+        let t = web_time::Instant::now();
+        let mut mixed = Vec::with_capacity(ends.len());
+        for &g in &ends {
+            let until = self.sample_at_frame(g, sr);
+            mixed.push(self.audio.as_mut().and_then(|a| a.pull(until, sources)));
+        }
+        // taken right here, on the thread that pulled, before other work can touch the flag (the
+        // audio position has already moved though: known web issue, see the module docs)
+        if filmcraft_media::pending::take() {
+            note_stage(Stage::Audio, t.elapsed());
+            return Ok(None);
+        }
+        self.audio_upto = self.audio_upto.max(end);
+        let mxf = self.settings.format.is_mxf();
+        for m in mixed {
+            out.push(prepare_audio(m, mxf, self.aenc.as_mut(), self.settings.audio.sample_format())?);
+        }
+        note_stage(Stage::Audio, t.elapsed());
+        Ok(Some(out))
     }
 
     fn write_video(&mut self, packets: Vec<EncodedPacket>) -> Result<()> {
@@ -498,6 +591,7 @@ impl Exporter {
     pub fn step(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
         if progress.cancel.load(Ordering::Relaxed) {
             self.ahead = None;
+            self.audio_ahead.clear();
             return Err(ExportError::Cancelled);
         }
         let _ = filmcraft_media::pending::take();
@@ -544,7 +638,12 @@ impl Exporter {
         let mut tail = std::mem::take(&mut self.queued);
         tail.extend(self.venc.flush()?);
         self.write_video(tail)?;
-        self.write_audio(mixed)?;
+        if !self.audio_ahead.is_empty() {
+            return Err(ExportError::Encode("internal: audio prepared past the end of the export".into()));
+        }
+        let mxf = self.settings.format.is_mxf();
+        let rest = prepare_audio(mixed, mxf, self.aenc.as_mut(), self.settings.audio.sample_format())?;
+        self.write_audio(rest)?;
         if let (Some(at), Some(a)) = (self.at, self.aenc.as_mut()) {
             let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
             for (au, duration) in a.flush_timed()? {
@@ -602,27 +701,56 @@ impl Exporter {
         if end <= f {
             return Err(ExportError::Encode("internal: an empty batch was rendered".into()));
         }
+        // the audio of this batch, mixed before encoding so a pending source stops the step before
+        // any frame of the batch is encoded; the analysis pass of a two-pass export has none
+        let audio = if self.first_pass {
+            Vec::new()
+        } else {
+            match self.batch_audio(f, end, sources)? {
+                Some(audio) => audio,
+                None => return Ok(Step::Pending),
+            }
+        };
         // the batch after this one, when the pool can render it while this one is encoded
         let plan =
             (end < self.f1 && self.overlapping() && !progress.cancel.load(Ordering::Relaxed)).then(|| (end, end.saturating_add(self.batch_len()).min(self.f1)));
         let Some((a, b)) = plan else {
-            return match self.encode_batch(f, frames, sources)? {
-                Encoded::Pending => Ok(Step::Pending),
-                Encoded::Done => {
-                    progress.done.fetch_add((end - f) as u64, Ordering::Relaxed);
-                    self.next = end;
-                    Ok(Step::Progress)
-                }
-            };
+            self.encode_batch(f, frames, audio)?;
+            progress.done.fetch_add((end - f) as u64, Ordering::Relaxed);
+            self.next = end;
+            return Ok(Step::Progress);
         };
+        // its audio too, once the container is open (opening it reads the audio settings and
+        // encoder, which the task holds meanwhile)
+        let audio_from = self.audio_upto.max(a);
+        let audio_ends = if !self.first_pass && (self.mux.is_some() || self.mxf.is_some()) { group_ends(self.f0, audio_from, b) } else { Vec::new() };
+        let mut aout = if audio_ends.is_empty() { None } else { self.audio.take() };
+        let mut aenc = if aout.is_some() { self.aenc.take() } else { None };
+        let (mxf, rate, pcm_format) = (self.settings.format.is_mxf(), self.pipe.rate, self.settings.audio.sample_format());
         let pipe = self.pipe.clone();
         let mut slot: Option<std::thread::Result<Option<Vec<Frame>>>> = None;
+        let mut audio_slot: Option<std::thread::Result<AudioPrepared>> = None;
         let mut encode_done: Option<web_time::Instant> = None;
         let encoded = rayon::in_place_scope(|s| {
             s.spawn(|_| {
                 slot = Some(catch_unwind(AssertUnwindSafe(|| timed(Stage::Render, || render_batch(&pipe, a, b, sources, prepare.as_ref(), f0)))));
             });
-            let r = self.encode_batch(f, frames, sources);
+            if let Some(ao) = aout.as_mut() {
+                let (aenc, ends, audio_slot) = (&mut aenc, &audio_ends, &mut audio_slot);
+                s.spawn(move |_| {
+                    *audio_slot = Some(catch_unwind(AssertUnwindSafe(|| {
+                        let t = web_time::Instant::now();
+                        // the flag is per thread: start clean and take it right after the pulls
+                        let _ = filmcraft_media::pending::take();
+                        let mixed: Vec<_> = ends.iter().map(|&g| ao.pull(rate.tick_of(g).to_units_floor(ao.sr as i64), sources)).collect();
+                        let pending = filmcraft_media::pending::take();
+                        let prepared = ends.iter().zip(mixed).map(|(&g, m)| Ok((g, prepare_audio(m, mxf, aenc.as_mut(), pcm_format)?))).collect();
+                        note_stage(Stage::Audio, t.elapsed());
+                        (prepared, pending)
+                    })));
+                });
+            }
+            let r = self.encode_batch(f, frames, audio);
             encode_done = Some(web_time::Instant::now());
             r
         });
@@ -630,56 +758,54 @@ impl Exporter {
         if let Some(t) = encode_done {
             note_stage(Stage::Wait, t.elapsed());
         }
-        match encoded? {
-            Encoded::Pending => Ok(Step::Pending),
-            Encoded::Done => {
-                self.overlapped_steps += 1;
-                progress.done.fetch_add((end - f) as u64, Ordering::Relaxed);
-                self.next = end;
-                match slot {
-                    Some(Ok(Some(frames))) => self.ahead = Some(Ahead { first: a, frames }),
-                    // a source was not ready: the next step renders this batch again
-                    Some(Ok(None)) | None => {}
-                    Some(Err(_)) => return Err(ExportError::Encode("internal error while rendering a frame (the panic was logged by the panic hook)".into())),
-                }
-                Ok(Step::Progress)
-            }
+        if aout.is_some() {
+            self.audio = aout;
+            self.aenc = aenc;
         }
+        encoded?;
+        match audio_slot {
+            None => {}
+            Some(Ok((Ok(prepared), false))) => {
+                #[cfg(test)]
+                {
+                    self.groups_ahead += prepared.len() as u64;
+                }
+                self.audio_ahead.extend(prepared);
+                self.audio_upto = b;
+            }
+            Some(Ok((Err(e), _))) => return Err(e),
+            // pending is set by web readers only, and the web never overlaps
+            Some(Ok((Ok(_), true))) => return Err(ExportError::Encode("internal: audio media was not ready while preparing audio ahead".into())),
+            Some(Err(_)) => return Err(ExportError::Encode("internal error while mixing audio (the panic was logged by the panic hook)".into())),
+        }
+        self.overlapped_steps += 1;
+        progress.done.fetch_add((end - f) as u64, Ordering::Relaxed);
+        self.next = end;
+        match slot {
+            Some(Ok(Some(frames))) => self.ahead = Some(Ahead { first: a, frames }),
+            // a source was not ready: the next step renders this batch again
+            Some(Ok(None)) | None => {}
+            Some(Err(_)) => return Err(ExportError::Encode("internal error while rendering a frame (the panic was logged by the panic hook)".into())),
+        }
+        Ok(Step::Progress)
     }
 
     /// Encode the rendered frames `f..` (the analysis pass of a two-pass export only encodes), mux
-    /// them with their audio, and drop each frame as soon as it is encoded.
-    fn encode_batch(&mut self, f: i64, frames: Vec<Frame>, sources: &dyn SourceProvider) -> Result<Encoded> {
+    /// them with their prepared `audio` (one per [`INTERLEAVE`] group ending in the batch), and drop
+    /// each frame as soon as it is encoded.
+    fn encode_batch(&mut self, f: i64, frames: Vec<Frame>, audio: Vec<PreparedAudio>) -> Result<()> {
         if self.first_pass {
             for (k, frame) in frames.into_iter().enumerate() {
                 timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), f + k as i64))?;
             }
-            return Ok(Encoded::Done);
+            return Ok(());
         }
-        let end = f.saturating_add(i64::try_from(frames.len()).unwrap_or(0));
-        // the audio of every interleave group that ends in this batch, mixed before encoding so a
-        // pending source stops the step before any frame of the batch is encoded (the audio position has
-        // already moved though: known web issue, see the module docs)
-        let cuts: Vec<i64> = (f + 1..=end).filter(|&g| (g - self.f0) % INTERLEAVE == 0).collect();
-        let mut mixed = Vec::with_capacity(cuts.len());
-        if let Some(sr) = self.audio.as_ref().map(|a| a.sr) {
-            let t = web_time::Instant::now();
-            for &g in &cuts {
-                let until = self.sample_at_frame(g, sr);
-                mixed.push(self.audio.as_mut().and_then(|a| a.pull(until, sources)));
-            }
-            note_stage(Stage::Audio, t.elapsed());
-        }
-        // taken right here, on the thread that pulled, before other work can touch the flag
-        if filmcraft_media::pending::take() {
-            return Ok(Encoded::Pending);
-        }
-        let mut mixed = mixed.into_iter();
+        let mut audio = audio.into_iter();
         for (k, frame) in frames.into_iter().enumerate() {
             let fi = f + k as i64;
             let packets = timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), fi))?;
             self.queued.extend(packets);
-            if cuts.contains(&(fi + 1)) {
+            if (fi + 1 - self.f0) % INTERLEAVE == 0 {
                 timed(Stage::Mux, || -> Result<()> {
                     if self.mux.is_none() && self.mxf.is_none() {
                         self.open_mux()?;
@@ -687,11 +813,14 @@ impl Exporter {
                     let packets = std::mem::take(&mut self.queued);
                     self.write_video(packets)
                 })?;
-                let pcm = mixed.next().flatten();
-                timed(Stage::Audio, || self.write_audio(pcm))?;
+                let group = audio.next().ok_or_else(|| ExportError::Encode("internal: a group's audio is missing".into()))?;
+                timed(Stage::Audio, || self.write_audio(group))?;
             }
         }
-        Ok(Encoded::Done)
+        if audio.next().is_some() {
+            return Err(ExportError::Encode("internal: audio left over after a batch".into()));
+        }
+        Ok(())
     }
 
     fn encode(&mut self, frames: &[(Vec<u8>, Vec<f32>)], f: i64) -> Result<Vec<EncodedPacket>> {

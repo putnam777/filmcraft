@@ -298,6 +298,9 @@ fn apply_flat_overrides(settings: &mut ExportSettings, p: &Value, cmd: &str) -> 
     if let Some(v) = p.get("gpuRendering") {
         settings.gpu_rendering = parse_gpu_rendering(v, cmd)?;
     }
+    if let Some(v) = crate::commands::checked_u32_p(p, "gpuRenderers", cmd)? {
+        settings.gpu_renderers = v;
+    }
     if let Some(v) = bool_p(p, "burnCaptions") {
         settings.burn_captions = v;
     }

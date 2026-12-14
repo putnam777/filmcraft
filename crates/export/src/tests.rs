@@ -6,9 +6,15 @@ use filmcraft_render::SourceMap;
 use filmcraft_time::TICKS_PER_SECOND;
 
 pub(crate) fn project() -> (Arc<Project>, ItemId, SourceMap) {
+    project_of(24)
+}
+
+/// [`project`] with `frames` frames of the matte and the tone.
+pub(crate) fn project_of(frames: i64) -> (Arc<Project>, ItemId, SourceMap) {
     let mut p = Project::new("x");
-    let g = GeneratorSource::new(Generator::ColorMatte { color: [1.0, 0.0, 0.0, 1.0] }, 320, 180, FrameRate::FPS_24, Tick(2 * TICKS_PER_SECOND));
-    let tone = GeneratorSource::new(Generator::Tone { hz: 440.0, db: -6.0 }, 320, 180, FrameRate::FPS_24, Tick(2 * TICKS_PER_SECOND));
+    let secs = frames / 24 + 2;
+    let g = GeneratorSource::new(Generator::ColorMatte { color: [1.0, 0.0, 0.0, 1.0] }, 320, 180, FrameRate::FPS_24, Tick(secs * TICKS_PER_SECOND));
+    let tone = GeneratorSource::new(Generator::Tone { hz: 440.0, db: -6.0 }, 320, 180, FrameRate::FPS_24, Tick(secs * TICKS_PER_SECOND));
     let add = |p: &mut Project, g: &GeneratorSource| {
         let info = g.info().clone();
         p.add_item(
@@ -32,8 +38,8 @@ pub(crate) fn project() -> (Arc<Project>, ItemId, SourceMap) {
     let t = add(&mut p, &tone);
     let seq = p.new_sequence("s", SequenceSettings { width: 320, height: 180, frame_rate: FrameRate::FPS_24, ..Default::default() }, 1, 1, None);
     let r = FrameRate::FPS_24;
-    let v = p.make_track_item(red, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(24)), r).unwrap();
-    let a = p.make_track_item(t, TrackKind::Audio, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(24)), r).unwrap();
+    let v = p.make_track_item(red, TrackKind::Video, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(frames)), r).unwrap();
+    let a = p.make_track_item(t, TrackKind::Audio, Tick::ZERO, TimeRange::new(Tick::ZERO, r.tick_of(frames)), r).unwrap();
     p.sequence_mut(seq).unwrap().video_tracks[0].items.push(v);
     p.sequence_mut(seq).unwrap().audio_tracks[0].items.push(a);
     let mut m = SourceMap::default();
