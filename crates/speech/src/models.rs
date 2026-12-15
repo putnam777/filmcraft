@@ -5,9 +5,13 @@
 //! FilmCraft or committed to the repository. Every file is pinned to a Hugging Face revision of
 //! OpenAI's own repositories and checked against its SHA-256 before it is used.
 //!
-//! A model can also come as pinned archives (Parakeet: the sherpa-onnx export and ONNX Runtime
-//! from GitHub releases): each archive is checked against its SHA-256, the files the model needs
-//! are unpacked and each checked against its own SHA-256, and the archive is deleted.
+//! A model can also come as pinned archives (ONNX Runtime, for Parakeet, from a versioned GitHub
+//! release): each archive is checked against its SHA-256, the files the model needs are unpacked
+//! and each checked against its own SHA-256, and the archive is deleted.
+//!
+//! Parakeet's own files follow the newest commit of sherpa-onnx's Hugging Face repository at run
+//! time, checked against the hashes Hugging Face lists for that commit; the pinned files are the
+//! fallback when it cannot be reached ([`crate::follow`]).
 //!
 //! Licence: OpenAI released the Whisper code and model weights under the MIT licence
 //! (<https://github.com/openai/whisper/blob/main/LICENSE>); the safetensors conversions OpenAI
@@ -17,6 +21,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::Digest;
+
+use crate::follow::{self, Follow};
 
 /// One file of a model.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -75,6 +81,9 @@ pub struct ModelInfo {
     pub files: &'static [ModelFile],
     pub archives: &'static [Archive],
     pub engine: Engine,
+    /// Follow the newest commit of a Hugging Face repository at run time; `files` pin the
+    /// fallback (see [`crate::follow`]).
+    pub follow: Option<Follow>,
 }
 
 impl ModelInfo {
@@ -138,6 +147,7 @@ static CATALOGUE: &[ModelInfo] = &[
         ],
         archives: &[],
         engine: Engine::Whisper,
+        follow: None,
     },
     ModelInfo {
         id: "whisper-base",
@@ -180,6 +190,7 @@ static CATALOGUE: &[ModelInfo] = &[
         ],
         archives: &[],
         engine: Engine::Whisper,
+        follow: None,
     },
     ModelInfo {
         id: "whisper-small",
@@ -222,6 +233,7 @@ static CATALOGUE: &[ModelInfo] = &[
         ],
         archives: &[],
         engine: Engine::Whisper,
+        follow: None,
     },
 ];
 
@@ -295,53 +307,38 @@ const ONNX_RUNTIME: Archive = Archive {
     ],
 };
 
-/// parakeet-tdt-0.6b-v3 (int8) as exported to ONNX by sherpa-onnx (its GitHub release archive).
-const PARAKEET_MODEL: Archive = Archive {
-    file: gh!(
-        "k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
-        "parakeet.tar.bz2",
-        "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
-        487211443
-    ),
-    compression: Compression::Bzip2,
-    members: &[
-        Member {
-            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/encoder.int8.onnx",
-            name: "encoder.int8.onnx",
-            sha256: "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479",
-            size: 652282294,
-        },
-        Member {
-            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/decoder.int8.onnx",
-            name: "decoder.int8.onnx",
-            sha256: "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
-            size: 11845274,
-        },
-        Member {
-            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/joiner.int8.onnx",
-            name: "joiner.int8.onnx",
-            sha256: "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98",
-            size: 6355277,
-        },
-        Member {
-            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/tokens.txt",
-            name: "tokens.txt",
-            sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
-            size: 93939,
-        },
-        Member {
-            path: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/README.md",
-            name: "README.md",
-            sha256: "701a3375e3fe77308d280c673d34146162d2f1602b44f97d99086e3f537a1119",
-            size: 4905,
-        },
-    ],
-};
+/// One file of sherpa-onnx's ONNX export of parakeet-tdt-0.6b-v3 (int8), from its Hugging Face
+/// repository at a fixed commit. A commit never changes; sherpa-onnx's GitHub release asset
+/// (`releases/download/asr-models/…`) is re-uploaded under the same name, which broke its pin.
+macro_rules! parakeet_file {
+    ($name:literal, $sha:literal, $size:expr) => {
+        ModelFile {
+            name: $name,
+            url: concat!(
+                "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/",
+                "ed5d745623472f97cfc2e6c2916ee248798fc5a8/",
+                $name
+            ),
+            sha256: $sha,
+            size: $size,
+        }
+    };
+}
+
+/// parakeet-tdt-0.6b-v3 (int8) as exported to ONNX by sherpa-onnx. Same names and hashes as the
+/// files the earlier release archive unpacked, so installs made from it stay installed.
+const PARAKEET_FILES: &[ModelFile] = &[
+    parakeet_file!("encoder.int8.onnx", "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479", 652282294),
+    parakeet_file!("decoder.int8.onnx", "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5", 11845274),
+    parakeet_file!("joiner.int8.onnx", "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98", 6355277),
+    parakeet_file!("tokens.txt", "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d", 93939),
+    parakeet_file!("README.md", "701a3375e3fe77308d280c673d34146162d2f1602b44f97d99086e3f537a1119", 4905),
+];
 
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))]
-const PARAKEET_ARCHIVES: &[Archive] = &[PARAKEET_MODEL, ONNX_RUNTIME];
+const PARAKEET_ARCHIVES: &[Archive] = &[ONNX_RUNTIME];
 #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64"))))]
-const PARAKEET_ARCHIVES: &[Archive] = &[PARAKEET_MODEL];
+const PARAKEET_ARCHIVES: &[Archive] = &[];
 
 const PARAKEET_INFO: ModelInfo = ModelInfo {
     id: PARAKEET,
@@ -353,9 +350,11 @@ const PARAKEET_INFO: ModelInfo = ModelInfo {
     license_url: "https://creativecommons.org/licenses/by/4.0/",
     author: "NVIDIA (weights); sherpa-onnx (ONNX export); Microsoft (ONNX Runtime)",
     source: "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
-    files: &[],
+    files: PARAKEET_FILES,
     archives: PARAKEET_ARCHIVES,
     engine: Engine::Parakeet,
+    // New exports reach users at run time (see `crate::follow`); `files` above are the fallback.
+    follow: Some(Follow { repo: "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8", branch: "main", pinned: "ed5d745623472f97cfc2e6c2916ee248798fc5a8" }),
 };
 
 /// Every model this build offers: the Whisper models, and Parakeet where this build runs it.
@@ -379,7 +378,7 @@ pub fn model_dir(models_dir: &Path, m: &ModelInfo) -> PathBuf {
     models_dir.join(m.id)
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains(['/', '\\'])
         && !matches!(name, "." | "..")
@@ -408,17 +407,73 @@ fn archive_installed(dir: &Path, archive: &Archive) -> bool {
     archive.members.iter().all(|m| valid_artifact(&dir.join(m.name), m.name, m.sha256, m.size))
 }
 
-/// All files present and matching their pinned size and SHA-256.
+fn file_names(m: &ModelInfo) -> Vec<&'static str> {
+    m.files.iter().map(|f| f.name).collect()
+}
+
+/// `m` follows upstream and `dir` holds a snapshot that covers its files and matches them.
+fn snapshot_installed(dir: &Path, m: &ModelInfo) -> bool {
+    m.follow.is_some() && follow::installed(dir, &file_names(m)).is_some()
+}
+
+/// All files present and matching their pinned size and SHA-256, or, for a model that follows
+/// upstream, the size and hash of the commit recorded in its `snapshot.json`.
 pub fn installed(models_dir: &Path, m: &ModelInfo) -> bool {
     let d = model_dir(models_dir, m);
-    m.files.iter().all(|f| valid_file(&d.join(f.name), f)) && m.archives.iter().all(|a| archive_installed(&d, a))
+    (m.files.iter().all(|f| valid_file(&d.join(f.name), f)) || snapshot_installed(&d, m)) && m.archives.iter().all(|a| archive_installed(&d, a))
 }
 
 /// Bytes still to download for `m` (files already present are skipped).
 pub fn missing_bytes(models_dir: &Path, m: &ModelInfo) -> u64 {
     let d = model_dir(models_dir, m);
-    m.files.iter().filter(|f| !valid_file(&d.join(f.name), f)).map(|f| f.size).sum::<u64>()
-        + m.archives.iter().filter(|a| !archive_installed(&d, a)).map(|a| a.file.size).sum::<u64>()
+    let files = if snapshot_installed(&d, m) { 0 } else { m.files.iter().filter(|f| !valid_file(&d.join(f.name), f)).map(|f| f.size).sum::<u64>() };
+    files + m.archives.iter().filter(|a| !archive_installed(&d, a)).map(|a| a.file.size).sum::<u64>()
+}
+
+/// The commit of the files installed for a model that follows upstream: the one its snapshot
+/// records, or the pinned one when the catalogue's own files are installed.
+pub fn installed_commit(models_dir: &Path, m: &ModelInfo) -> Option<String> {
+    let f = m.follow?;
+    let d = model_dir(models_dir, m);
+    if let Some(snap) = follow::installed(&d, &file_names(m)) {
+        return Some(snap.commit);
+    }
+    m.files.iter().all(|file| valid_file(&d.join(file.name), file)).then(|| f.pinned.to_string())
+}
+
+/// Get `m` ready to load: for a model that follows upstream, move it to the newest commit when
+/// the Hugging Face API answers (when it does not, the installed files are used, or the pinned
+/// ones are downloaded); then download whatever else is missing. Returns whether files were
+/// replaced: load the model, then call [`keep_update`] if it loads or [`undo_update`] if not.
+/// An update that was swapped in but never settled is returned again without a new check.
+#[cfg(feature = "download")]
+pub fn update(models_dir: &Path, m: &ModelInfo, progress: DownloadProgress) -> Result<bool, crate::SpeechError> {
+    let dir = model_dir(models_dir, m);
+    let mut replaced = false;
+    if let Some(f) = m.follow {
+        if follow::pending(&dir) {
+            return Ok(true);
+        }
+        if let Ok(snap) = follow::latest(&f, &file_names(m))
+            && !follow::rejected(&dir, &snap.commit)
+        {
+            replaced = follow::install(&dir, &f, &snap, &mut *progress)?;
+        }
+    }
+    if !installed(models_dir, m) {
+        download(models_dir, m, progress)?;
+    }
+    Ok(replaced)
+}
+
+/// The model loaded after [`update`] replaced files: delete the files it replaced.
+pub fn keep_update(models_dir: &Path, m: &ModelInfo) -> Result<(), crate::SpeechError> {
+    follow::keep(&model_dir(models_dir, m))
+}
+
+/// The model did not load after [`update`] replaced files: put back the files it replaced.
+pub fn undo_update(models_dir: &Path, m: &ModelInfo) -> Result<(), crate::SpeechError> {
+    follow::undo(&model_dir(models_dir, m))
 }
 
 /// The tokenizer shared by the multilingual models has one checksum.
@@ -564,7 +619,7 @@ pub fn download_files(dir: &Path, files: &[ModelFile], progress: DownloadProgres
 }
 
 #[cfg(feature = "download")]
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     let provider = std::sync::Arc::new(rustls_rustcrypto::provider());
     ureq::Agent::config_builder()
         .tls_config(
@@ -590,21 +645,71 @@ mod tests {
             assert!(m.size() > 100_000_000, "{}", m.id);
             for a in m.archives {
                 assert!(a.file.url.starts_with("https://github.com/"), "{}", a.file.url);
+                // A versioned release (`…/releases/download/v1.2.3/…`): a project re-uploads
+                // assets under a rolling tag such as `asr-models`, which breaks the pinned hash.
+                assert!(a.file.url.contains("/releases/download/v"), "not a versioned release: {}", a.file.url);
                 assert_eq!(a.file.sha256.len(), 64);
                 for mem in a.members {
                     assert!(valid_name(mem.name) && mem.sha256.len() == 64 && mem.size > 0, "{}", mem.name);
                 }
             }
             for f in m.files {
-                assert!(f.url.starts_with("https://huggingface.co/openai/whisper-"), "{}", f.url);
-                assert!(f.url.contains("/resolve/") && f.url.ends_with(f.name));
+                assert!(f.url.starts_with("https://huggingface.co/"), "{}", f.url);
+                // Resolved at a full commit id, never a branch such as `main` that can move.
+                let rev = f.url.split("/resolve/").nth(1).and_then(|rest| rest.split('/').next()).unwrap_or("");
+                assert!(rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()), "not pinned to a commit: {}", f.url);
+                assert!(f.url.ends_with(f.name));
                 assert_eq!(f.sha256.len(), 64);
                 assert!(f.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
                 if f.name == "tokenizer.json" {
                     assert_eq!(f.sha256, shared_tokenizer_sha());
                 }
+                // the fallback files of a model that follows upstream are its pinned commit's
+                if let Some(follow) = m.follow {
+                    assert_eq!(rev, follow.pinned, "{}", f.url);
+                    assert_eq!(f.url, crate::follow::file_url(&follow, follow.pinned, f.name));
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_matching_snapshot_counts_as_installed() {
+        static FILES: &[ModelFile] =
+            &[ModelFile { name: "tiny.bin", url: "", sha256: "0000000000000000000000000000000000000000000000000000000000000000", size: 3 }];
+        let model = ModelInfo {
+            id: "follow-test",
+            name: "",
+            multilingual: false,
+            description: "",
+            license: "",
+            license_url: "",
+            author: "",
+            source: "",
+            files: FILES,
+            archives: &[],
+            engine: Engine::Parakeet,
+            follow: Some(Follow { repo: "owner/name", branch: "main", pinned: "0000000000000000000000000000000000000000" }),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let dir = model_dir(root.path(), &model);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tiny.bin"), b"abc").unwrap();
+        assert!(!installed(root.path(), &model), "pinned hash does not match and there is no snapshot");
+        let snap = crate::follow::Snapshot {
+            commit: "47ae16ffe8296c615b38407145d645adf5f9e8c0".into(),
+            files: vec![crate::follow::SnapshotFile {
+                name: "tiny.bin".into(),
+                size: 3,
+                hash: crate::follow::FileHash::Sha256("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()),
+            }],
+        };
+        std::fs::write(dir.join(crate::follow::SNAPSHOT), serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert!(installed(root.path(), &model));
+        assert_eq!(missing_bytes(root.path(), &model), 0);
+        assert_eq!(installed_commit(root.path(), &model).as_deref(), Some(snap.commit.as_str()));
+        std::fs::write(dir.join("tiny.bin"), b"abd").unwrap();
+        assert!(!installed(root.path(), &model), "same length, other contents");
     }
 
     #[test]
@@ -644,6 +749,7 @@ mod tests {
             files: FILES,
             archives: &[],
             engine: Engine::Whisper,
+            follow: None,
         };
         let root = tempfile::tempdir().unwrap();
         let directory = model_dir(root.path(), &model);

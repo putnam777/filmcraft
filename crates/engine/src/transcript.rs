@@ -482,22 +482,49 @@ fn generate_in_background(s: &mut Session, items: Vec<ItemId>, model: String, op
             }
             let model = model.clone();
             Box::new(move |progress: &mut dyn FnMut(f32, String) -> bool| {
+                // Download it if missing; a model that follows upstream also moves to the newest
+                // commit here (offline, the installed files are used).
                 #[cfg(feature = "speech-download")]
-                if !filmcraft_speech::models::installed(&dir, m) {
-                    let mb = filmcraft_speech::models::missing_bytes(&dir, m) / 1_000_000;
-                    filmcraft_speech::models::download(&dir, m, &mut |done, total, _| {
+                let replaced = {
+                    let fresh = !filmcraft_speech::models::installed(&dir, m);
+                    filmcraft_speech::models::update(&dir, m, &mut |done, total, _| {
                         let f = done as f32 / total.max(1) as f32;
-                        progress(f, format!("Downloading the speech model (once): {} of {mb} MB", done / 1_000_000))
+                        let what = if fresh { "Downloading the speech model (once)" } else { "Updating the speech model" };
+                        progress(f, format!("{what}: {} of {} MB", done / 1_000_000, total / 1_000_000))
                     })
                     .map_err(|e| match e {
                         SpeechError::Cancelled => STOPPED.to_string(),
                         e => format!("downloading {}: {e}", m.id),
-                    })?;
-                }
+                    })?
+                };
                 #[cfg(not(feature = "speech-download"))]
-                let _ = (&progress, m);
+                let (replaced, _) = (false, &m);
                 progress(1.0, "Loading the speech model".into());
-                filmcraft_speech::load(&dir, &model).map_err(|e| e.to_string())
+                match filmcraft_speech::load(&dir, &model) {
+                    Ok(t) => {
+                        if replaced {
+                            filmcraft_speech::models::keep_update(&dir, m).map_err(|e| e.to_string())?;
+                        }
+                        Ok(t)
+                    }
+                    // The new upstream commit does not load here: go back to the files it replaced
+                    // (or, for a first download, to the pinned files) and load those.
+                    #[cfg(feature = "speech-download")]
+                    Err(new) if replaced => {
+                        filmcraft_speech::models::undo_update(&dir, m).map_err(|e| e.to_string())?;
+                        if !filmcraft_speech::models::installed(&dir, m) {
+                            filmcraft_speech::models::download(&dir, m, &mut |done, total, _| {
+                                progress(
+                                    done as f32 / total.max(1) as f32,
+                                    format!("Downloading the speech model (once): {} of {} MB", done / 1_000_000, total / 1_000_000),
+                                )
+                            })
+                            .map_err(|e| format!("the newest {} did not load ({new}); downloading the earlier one: {e}", m.id))?;
+                        }
+                        filmcraft_speech::load(&dir, &model).map_err(|e| format!("the newest {} did not load ({new}), nor the earlier one: {e}", m.id))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             })
         }
     };
@@ -983,6 +1010,8 @@ fn models(_: &mut Session, _: &Value) -> Result<Value> {
             "id": m.id, "name": m.name, "multilingual": m.multilingual, "description": m.description,
             "license": m.license, "source": m.source, "size": m.size(),
             "installed": dir.as_ref().is_some_and(|d| filmcraft_speech::models::installed(d, m)),
+            "followsUpstream": m.follow.is_some(),
+            "revision": dir.as_ref().and_then(|d| filmcraft_speech::models::installed_commit(d, m)),
         })).collect::<Vec<_>>(),
     }))
 }
@@ -995,8 +1024,14 @@ fn download_model(_: &mut Session, p: &Value) -> Result<Value> {
     let dir = models_dir().ok_or_else(|| EngineError::Other("no data directory for speech models".into()))?;
     #[cfg(feature = "speech-download")]
     {
-        filmcraft_speech::models::download(&dir, m, &mut |_, _, _| true).map_err(speech_err)?;
-        Ok(json!({"model": m.id, "dir": filmcraft_speech::models::model_dir(&dir, m).to_string_lossy()}))
+        // For a model that follows upstream this installs its newest commit; the next
+        // transcription loads it and keeps it, or goes back to the earlier files.
+        filmcraft_speech::models::update(&dir, m, &mut |_, _, _| true).map_err(speech_err)?;
+        Ok(json!({
+            "model": m.id,
+            "dir": filmcraft_speech::models::model_dir(&dir, m).to_string_lossy(),
+            "revision": filmcraft_speech::models::installed_commit(&dir, m),
+        }))
     }
     #[cfg(not(feature = "speech-download"))]
     {
